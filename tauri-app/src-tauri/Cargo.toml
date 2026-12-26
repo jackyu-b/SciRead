@@ -1,0 +1,41 @@
+[package]
+name = "sciread"
+version = "2.0.0"
+description = "科研文献双栏 AI 翻译阅读器 — Scientific Literature Dual-Pane AI Translation Reader"
+authors = ["SciRead"]
+edition = "2021"
+
+[lib]
+name = "sciread_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+sha1 = "0.10"
+hex = "0.4"
+regex = "1"
+once_cell = "1"
+uuid = { version = "1", features = ["v4"] }
+dirs = "5"
+parking_lot = "0.12"
+thiserror = "2"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

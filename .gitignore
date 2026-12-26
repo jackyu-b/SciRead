@@ -50,10 +50,24 @@ env/
 # =====================================================================
 build/
 dist/
+dist-portable/
 *.zip
 *.tar.gz
 *.exe
+*.msi
 *.manifest
+
+# =====================================================================
+# Tauri 2 / Rust / Node.js / Vite
+# =====================================================================
+node_modules/
+tauri-app/dist/
+tauri-app/dist-portable/
+tauri-app/src-tauri/target/
+tauri-app/src-tauri/gen/schemas/
+*.tsbuildinfo
+*.log
+npm-debug.log*
 
 # =====================================================================
 # Editors & OS files

@@ -1,0 +1,566 @@
+/**
+ * Column-aware scientific PDF text extraction, de-hyphenation, ligature cleanup,
+ * and balanced-resolution canvas rendering for Vision API translation.
+ *
+ * Ports and refines the Python PyMuPDF baseline (`src/sciread/pdf_service.py`)
+ * directly on top of PDF.js text items with bounding geometry.
+ */
+
+export interface RawPdfSpan {
+  str: string;
+  x0: number;
+  y0: number; // top-down coordinate
+  x1: number;
+  y1: number;
+  fontSize: number;
+  hasEOL?: boolean;
+}
+
+interface TextLine {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  fontSize: number;
+  text: string;
+}
+
+interface BlockItem {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  lines: TextLine[];
+  text: string;
+}
+
+const LIGATURE_RE = /[\ufb00-\ufb06\u00a0\u200b\u00ad]/g;
+const LIGATURE_TABLE: Record<string, string> = {
+  "\ufb00": "ff",
+  "\ufb01": "fi",
+  "\ufb02": "fl",
+  "\ufb03": "ffi",
+  "\ufb04": "ffl",
+  "\ufb05": "st",
+  "\ufb06": "st",
+  "\u00a0": " ",
+  "\u200b": "",
+  "\u00ad": "",
+};
+
+const KEEP_HYPHEN_PREFIXES = [
+  "non-",
+  "sub-",
+  "pre-",
+  "post-",
+  "semi-",
+  "multi-",
+  "quasi-",
+  "pseudo-",
+  "macro-",
+  "micro-",
+  "nano-",
+  "cross-",
+  "self-",
+  "co-",
+  "counter-",
+  "inter-",
+  "intra-",
+  "two-",
+  "three-",
+  "one-",
+  "first-",
+  "second-",
+  "third-",
+  "steady-",
+  "time-",
+  "space-",
+  "high-",
+  "low-",
+  "finite-",
+  "zero-",
+  "well-",
+  "ill-",
+];
+
+const MATH_LINE_RE =
+  /(=|≈|≡|≤|≥|±|∂|∇|∫|∑|∏|√|∞|→|↦|∈|∀|∃|\(\d+[a-z]?\)\s*$)/;
+const LIST_START_RE = /^(\d+[.)]\s+|\(\d+\)\s+|[•·▪■◦–—-]\s+|[a-zA-Z]\)\s+)/;
+const HEADING_NUM_RE =
+  /^(\d+(?:\.\d+)*\.?\s+[A-Z]|[IVX]+\.\s+[A-Z]|Abstract\b|Introduction\b|Conclusion|References\b|Appendix\b)/;
+
+export function cleanText(s: string): string {
+  return s
+    .replace(LIGATURE_RE, (ch) => LIGATURE_TABLE[ch] ?? ch)
+    .replace(/[ \t]+/g, " ")
+    .trim();
+}
+
+export function joinBlockLines(lineTexts: string[]): string {
+  const texts = lineTexts.map(cleanText).filter(Boolean);
+  if (texts.length === 0) return "";
+
+  const out: string[] = [texts[0]];
+  for (let i = 1; i < texts.length; i++) {
+    const nxt = texts[i];
+    const prev = out[out.length - 1];
+
+    if (LIST_START_RE.test(nxt) || HEADING_NUM_RE.test(nxt)) {
+      out.push(nxt);
+      continue;
+    }
+
+    const prevMath = MATH_LINE_RE.test(prev) && prev.length < 90;
+    const nxtMath = MATH_LINE_RE.test(nxt) && nxt.length < 90;
+    if (
+      (prevMath && /\(\d+[a-z]?\)\s*$/.test(prev)) ||
+      (nxtMath &&
+        (nxt.startsWith("=") ||
+          nxt.startsWith("+") ||
+          /\(\d+[a-z]?\)\s*$/.test(nxt)))
+    ) {
+      out.push(nxt);
+      continue;
+    }
+
+    // De-hyphenation across wrapped line break
+    if (
+      (prev.endsWith("-") || prev.endsWith("\u2010")) &&
+      prev.length >= 2 &&
+      /[A-Za-z]/.test(prev[prev.length - 2]) &&
+      nxt.length > 0 &&
+      /^[a-z]/.test(nxt)
+    ) {
+      const lastWord = prev.split(/[\s([{/'"]+/).pop()?.toLowerCase() ?? "";
+      if (
+        prev.endsWith("-") &&
+        KEEP_HYPHEN_PREFIXES.some((pref) => lastWord.startsWith(pref))
+      ) {
+        out[out.length - 1] = prev + nxt;
+      } else {
+        out[out.length - 1] = prev.slice(0, -1) + nxt;
+      }
+      continue;
+    }
+
+    out[out.length - 1] = `${prev} ${nxt}`;
+  }
+  return out.join("\n");
+}
+
+function groupSpansIntoLines(spans: RawPdfSpan[], pageWidth: number): TextLine[] {
+  const valid = spans.filter((s) => cleanText(s.str).length > 0 || s.str === " ");
+  if (valid.length === 0) return [];
+
+  // Sort roughly top-to-bottom, then left-to-right
+  const sorted = [...valid].sort((a, b) => {
+    const midA = 0.5 * (a.y0 + a.y1);
+    const midB = 0.5 * (b.y0 + b.y1);
+    const tol = Math.max(2.5, Math.min(a.fontSize, b.fontSize) * 0.45);
+    if (Math.abs(midA - midB) <= tol) {
+      return a.x0 - b.x0;
+    }
+    return midA - midB;
+  });
+
+  // First bucket into horizontal visual rows
+  const rowBuckets: RawPdfSpan[][] = [];
+  for (const sp of sorted) {
+    const midY = 0.5 * (sp.y0 + sp.y1);
+    const lastBucket = rowBuckets[rowBuckets.length - 1];
+    if (lastBucket) {
+      const ref = lastBucket[0];
+      const refMidY = 0.5 * (ref.y0 + ref.y1);
+      const tol = Math.max(3.0, Math.min(ref.fontSize, sp.fontSize) * 0.48);
+      if (Math.abs(midY - refMidY) <= tol) {
+        lastBucket.push(sp);
+        continue;
+      }
+    }
+    rowBuckets.push([sp]);
+  }
+
+  // Split each visual row whenever there is a column gutter gap (> ~2.2x fontSize or > 4% page width)
+  const lines: TextLine[] = [];
+  for (const bucket of rowBuckets) {
+    bucket.sort((a, b) => a.x0 - b.x0);
+    const segments: RawPdfSpan[][] = [];
+    for (const sp of bucket) {
+      const cur = segments[segments.length - 1];
+      if (cur) {
+        const prev = cur[cur.length - 1];
+        const gap = sp.x0 - prev.x1;
+        const gutterThreshold = Math.max(
+          16,
+          Math.min(prev.fontSize, sp.fontSize) * 2.4,
+          pageWidth * 0.032,
+        );
+        if (gap > gutterThreshold) {
+          segments.push([sp]);
+          continue;
+        }
+        cur.push(sp);
+      } else {
+        segments.push([sp]);
+      }
+    }
+
+    for (const seg of segments) {
+      let text = "";
+      let prevX1: number | null = null;
+      let fontSum = 0;
+      let fontCnt = 0;
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+
+      for (const sp of seg) {
+        if (sp.str.length === 0) continue;
+        if (
+          prevX1 !== null &&
+          sp.x0 - prevX1 > Math.max(1.4, sp.fontSize * 0.16) &&
+          !text.endsWith(" ") &&
+          !sp.str.startsWith(" ")
+        ) {
+          text += " ";
+        }
+        text += sp.str;
+        prevX1 = sp.x1;
+        fontSum += sp.fontSize;
+        fontCnt += 1;
+        if (sp.x0 < x0) x0 = sp.x0;
+        if (sp.y0 < y0) y0 = sp.y0;
+        if (sp.x1 > x1) x1 = sp.x1;
+        if (sp.y1 > y1) y1 = sp.y1;
+      }
+
+      const cleaned = cleanText(text);
+      if (cleaned) {
+        lines.push({
+          x0,
+          y0,
+          x1,
+          y1,
+          fontSize: fontCnt > 0 ? fontSum / fontCnt : 10,
+          text: cleaned,
+        });
+      }
+    }
+  }
+
+  return lines;
+}
+
+function groupLinesIntoBlocks(lines: TextLine[], pageWidth: number): BlockItem[] {
+  if (lines.length === 0) return [];
+  const mid = pageWidth * 0.5;
+
+  const classify = (l: TextLine): "L" | "R" | "S" => {
+    const w = l.x1 - l.x0;
+    const cx = 0.5 * (l.x0 + l.x1);
+    if (l.x0 < mid - pageWidth * 0.04 && l.x1 > mid + pageWidth * 0.04 && w > pageWidth * 0.56) {
+      return "S";
+    }
+    if (cx < mid && l.x1 <= mid + pageWidth * 0.045) return "L";
+    if (cx >= mid && l.x0 >= mid - pageWidth * 0.045) return "R";
+    return "S";
+  };
+
+  // Detect lines that genuinely sit inside a two-column band (overlapping Y with an opposite-column line)
+  const lLinesAll = lines.filter((l) => classify(l) === "L");
+  const rLinesAll = lines.filter((l) => classify(l) === "R");
+  const isInTwoColBand = (line: TextLine): boolean => {
+    const cls = classify(line);
+    if (cls === "L") {
+      return rLinesAll.some((rb) => Math.min(line.y1, rb.y1) - Math.max(line.y0, rb.y0) > 2);
+    }
+    if (cls === "R") {
+      return lLinesAll.some((lb) => Math.min(line.y1, lb.y1) - Math.max(line.y0, lb.y0) > 2);
+    }
+    return false;
+  };
+  let twoColOverlapCount = 0;
+  if (lLinesAll.length >= 3 && rLinesAll.length >= 3) {
+    for (const lb of lLinesAll) {
+      if (isInTwoColBand(lb)) {
+        twoColOverlapCount++;
+        if (twoColOverlapCount >= 2) break;
+      }
+    }
+  }
+  const twoCol = twoColOverlapCount >= 2;
+
+  const buckets: TextLine[][] = [];
+  if (twoCol) {
+    const lLines: TextLine[] = [];
+    const rLines: TextLine[] = [];
+    const sLines: TextLine[] = [];
+    for (const line of lines) {
+      const cls = classify(line);
+      if (cls === "S") {
+        sLines.push(line);
+      } else {
+        // Keep a short trailing line of a spanning paragraph (e.g. Abstract) in sLines
+        // if it has no opposite-column partner at its vertical position and sits right below a spanning line
+        const hasPartner = isInTwoColBand(line);
+        const nearAboveSpan =
+          !hasPartner &&
+          lines.some(
+            (other) =>
+              classify(other) === "S" &&
+              line.y0 - other.y1 >= -2 &&
+              line.y0 - other.y1 <= Math.max(8, line.fontSize * 0.9),
+          );
+        if (nearAboveSpan) {
+          sLines.push(line);
+        } else if (cls === "L") {
+          lLines.push(line);
+        } else {
+          rLines.push(line);
+        }
+      }
+    }
+    buckets.push(lLines, rLines, sLines);
+  } else {
+    buckets.push([...lines]);
+  }
+
+  const blocks: BlockItem[] = [];
+  for (const bucket of buckets) {
+    bucket.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+    let current: TextLine[] = [];
+
+    const flush = () => {
+      if (current.length === 0) return;
+      const x0 = Math.min(...current.map((l) => l.x0));
+      const y0 = Math.min(...current.map((l) => l.y0));
+      const x1 = Math.max(...current.map((l) => l.x1));
+      const y1 = Math.max(...current.map((l) => l.y1));
+      const text = joinBlockLines(current.map((l) => l.text));
+      if (text) {
+        blocks.push({ x0, y0, x1, y1, lines: current, text });
+      }
+      current = [];
+    };
+
+    for (const line of bucket) {
+      if (current.length === 0) {
+        current.push(line);
+        continue;
+      }
+      const prev = current[current.length - 1];
+      const gapY = line.y0 - prev.y1;
+      const avgFont = 0.5 * (prev.fontSize + line.fontSize);
+      const fontJump = Math.abs(line.fontSize - prev.fontSize) > avgFont * 0.28;
+      const newSection = HEADING_NUM_RE.test(line.text) && gapY > avgFont * 0.2;
+      const paraGap = gapY > Math.max(5.5, avgFont * 0.72);
+      const bigHorizJump = twoCol
+        ? false
+        : Math.abs(line.x0 - prev.x0) > pageWidth * 0.28 && gapY > avgFont * 0.2;
+
+      if (fontJump || newSection || paraGap || bigHorizJump) {
+        flush();
+      }
+      current.push(line);
+    }
+    flush();
+  }
+
+  return blocks;
+}
+
+export function orderBlocksColumnAware(
+  blocks: BlockItem[],
+  pageWidth: number,
+  pageHeight: number,
+): BlockItem[] {
+  if (blocks.length <= 1 || pageWidth <= 0) {
+    return [...blocks].sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+  }
+
+  const headers: BlockItem[] = [];
+  const footers: BlockItem[] = [];
+  const body: BlockItem[] = [];
+
+  if (pageHeight > 0) {
+    for (const b of blocks) {
+      const h = b.y1 - b.y0;
+      if (h < 28 && b.y1 < pageHeight * 0.055) {
+        headers.push(b);
+      } else if (h < 36 && b.y0 > pageHeight * 0.915) {
+        footers.push(b);
+      } else {
+        body.push(b);
+      }
+    }
+  } else {
+    body.push(...blocks);
+  }
+
+  headers.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+  footers.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+
+  const mid = pageWidth * 0.5;
+  const left: BlockItem[] = [];
+  const right: BlockItem[] = [];
+  const span: BlockItem[] = [];
+
+  for (const b of body) {
+    const w = b.x1 - b.x0;
+    const cx = 0.5 * (b.x0 + b.x1);
+    const crosses =
+      b.x0 < mid - pageWidth * 0.04 && b.x1 > mid + pageWidth * 0.04;
+    if (crosses && w > pageWidth * 0.56) {
+      span.push(b);
+    } else if (cx < mid && b.x1 <= mid + pageWidth * 0.045) {
+      left.push(b);
+    } else if (cx >= mid && b.x0 >= mid - pageWidth * 0.045) {
+      right.push(b);
+    } else {
+      span.push(b);
+    }
+  }
+
+  let hasTwoCols = false;
+  if (left.length >= 2 && right.length >= 2) {
+    for (const lb of left) {
+      if (right.some((rb) => Math.min(lb.y1, rb.y1) - Math.max(lb.y0, rb.y0) > 8)) {
+        hasTwoCols = true;
+        break;
+      }
+    }
+  }
+
+  if (!hasTwoCols) {
+    const sorted = [...body].sort((a, b) =>
+      Math.abs(a.y0 - b.y0) < 2 ? a.x0 - b.x0 : a.y0 - b.y0,
+    );
+    return [...headers, ...sorted, ...footers];
+  }
+
+  const spanSorted = [...span].sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+  const ordered: BlockItem[] = [];
+
+  const emitRegion = (yMin: number, yMax: number) => {
+    const lp = left
+      .filter((b) => {
+        const my = 0.5 * (b.y0 + b.y1);
+        return my >= yMin && my < yMax;
+      })
+      .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+    const rp = right
+      .filter((b) => {
+        const my = 0.5 * (b.y0 + b.y1);
+        return my >= yMin && my < yMax;
+      })
+      .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+    ordered.push(...lp, ...rp);
+  };
+
+  let cursorY = -1e9;
+  for (const sb of spanSorted) {
+    const sbMid = 0.5 * (sb.y0 + sb.y1);
+    if (sb.x1 - sb.x0 > pageWidth * 0.56) {
+      emitRegion(cursorY, sb.y0 + 1);
+      ordered.push(sb);
+      cursorY = sb.y0 + 1;
+    } else {
+      emitRegion(cursorY, sbMid);
+      ordered.push(sb);
+      cursorY = sbMid;
+    }
+  }
+  emitRegion(cursorY, 1e9);
+
+  // Deduplicate safety guard
+  const seen = new Set<BlockItem>();
+  const finalBody: BlockItem[] = [];
+  for (const b of [...ordered, ...left, ...right, ...span]) {
+    if (!seen.has(b)) {
+      seen.add(b);
+      finalBody.push(b);
+    }
+  }
+  return [...headers, ...finalBody, ...footers];
+}
+
+export function extractFromSpans(
+  spans: RawPdfSpan[],
+  pageWidth: number,
+  pageHeight: number,
+): string {
+  const lines = groupSpansIntoLines(spans, pageWidth);
+  const blocks = groupLinesIntoBlocks(lines, pageWidth);
+  const ordered = orderBlocksColumnAware(blocks, pageWidth, pageHeight);
+  return ordered.map((b) => b.text).join("\n\n");
+}
+
+// Convert PDF.js textContent items to top-down RawPdfSpan list
+export function pdfjsItemsToSpans(
+  items: Array<{
+    str?: string;
+    transform?: number[];
+    width?: number;
+    height?: number;
+    hasEOL?: boolean;
+  }>,
+  pageHeight: number,
+): RawPdfSpan[] {
+  const spans: RawPdfSpan[] = [];
+  for (const item of items) {
+    if (!item.str || !item.transform || item.transform.length < 6) continue;
+    const [, , c, d, tx, ty] = item.transform;
+    const fontSize = Math.max(1, Math.hypot(c, d) || item.height || 10);
+    const width = Math.max(0, item.width ?? 0);
+    const x0 = tx;
+    const x1 = tx + width;
+    // Flip PDF bottom-up y into top-down y
+    const yBottom = pageHeight - ty;
+    const y0 = yBottom - fontSize * 0.9;
+    const y1 = yBottom + fontSize * 0.15;
+    spans.push({ str: item.str, x0, y0, x1, y1, fontSize, hasEOL: item.hasEOL });
+  }
+  return spans;
+}
+
+import type { PDFPageProxy } from "pdfjs-dist";
+
+/**
+ * Render a PDF.js page proxy to a balanced base64 data URL for Vision API translation.
+ */
+export async function renderPdfPageToDataUrl(
+  page: PDFPageProxy,
+  opts: {
+    dpi: number;
+    maxDim: number;
+    format: "jpeg" | "png";
+    quality: number;
+  },
+): Promise<{ dataUrl: string; width: number; height: number }> {
+  const baseVp = page.getViewport({ scale: 1.0 });
+  let scale = Math.max(72, Math.min(300, opts.dpi)) / 72.0;
+  const longest = Math.max(baseVp.width, baseVp.height) * scale;
+  if (longest > opts.maxDim && longest > 0) {
+    scale *= opts.maxDim / longest;
+  }
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(viewport.width));
+  canvas.height = Math.max(1, Math.round(viewport.height));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("无法创建离屏画布上下文");
+  }
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport }).promise;
+
+  const mime = opts.format === "png" ? "image/png" : "image/jpeg";
+  const quality = Math.max(0.5, Math.min(1.0, opts.quality / 100));
+  const dataUrl =
+    opts.format === "png"
+      ? canvas.toDataURL(mime)
+      : canvas.toDataURL(mime, quality);
+  return { dataUrl, width: canvas.width, height: canvas.height };
+}

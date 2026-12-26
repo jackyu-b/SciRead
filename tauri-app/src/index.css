@@ -1,0 +1,322 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="light"] {
+  --bg-app: #f5f3ee;
+  --bg-header: #fcfbf8;
+  --bg-surface: #ffffff;
+  --bg-subtle: #efece5;
+  --bg-canvas: #e8e5dc;
+  --bg-hover: rgba(28, 33, 40, 0.055);
+  --bg-active: #e3eef9;
+  --border: #e1ddd2;
+  --border-strong: #cbc4b4;
+  --text-primary: #1c2128;
+  --text-secondary: #525d6b;
+  --text-muted: #7b8491;
+  --accent: #245ea0;
+  --accent-hover: #1d4e86;
+  --accent-soft: #e6f0fb;
+  --accent-fg: #ffffff;
+  --danger: #b9382e;
+  --danger-soft: #fdeceb;
+  --success: #1f7a4c;
+  --success-soft: #e8f5ee;
+  --warn: #a05c06;
+  --warn-soft: #fef4e2;
+  --shadow-sm: 0 1px 2px rgba(20, 25, 35, 0.05);
+  --shadow-page: 0 6px 24px rgba(20, 24, 32, 0.11), 0 1px 3px rgba(20, 24, 32, 0.08);
+  --shadow-modal: 0 24px 60px rgba(15, 20, 30, 0.18), 0 4px 12px rgba(15, 20, 30, 0.08);
+  --code-bg: #f3f1ea;
+  --table-head: #f2efe8;
+  --quote-border: #3a72a4;
+  --scrollbar: rgba(60, 65, 75, 0.2);
+  --scrollbar-hover: rgba(60, 65, 75, 0.38);
+}
+
+[data-theme="sepia"] {
+  --bg-app: #efe7d4;
+  --bg-header: #f6f0e1;
+  --bg-surface: #faf5e8;
+  --bg-subtle: #e7ddc6;
+  --bg-canvas: #e0d5bc;
+  --bg-hover: rgba(65, 48, 22, 0.06);
+  --bg-active: #e4d8bd;
+  --border: #d9cfb6;
+  --border-strong: #c2b494;
+  --text-primary: #302618;
+  --text-secondary: #5e4f39;
+  --text-muted: #84745c;
+  --accent: #7a4c1d;
+  --accent-hover: #633d16;
+  --accent-soft: #ece0c7;
+  --accent-fg: #ffffff;
+  --danger: #a53429;
+  --danger-soft: #f7dfd9;
+  --success: #2c6d41;
+  --success-soft: #e0ebd9;
+  --warn: #8d5509;
+  --warn-soft: #f6e7c9;
+  --shadow-sm: 0 1px 2px rgba(55, 40, 15, 0.06);
+  --shadow-page: 0 6px 24px rgba(55, 40, 15, 0.13), 0 1px 3px rgba(55, 40, 15, 0.09);
+  --shadow-modal: 0 24px 60px rgba(45, 32, 12, 0.22);
+  --code-bg: #eee5d0;
+  --table-head: #eae0c8;
+  --quote-border: #8e6132;
+  --scrollbar: rgba(90, 68, 35, 0.24);
+  --scrollbar-hover: rgba(90, 68, 35, 0.42);
+}
+
+[data-theme="dark"] {
+  --bg-app: #0f1318;
+  --bg-header: #141921;
+  --bg-surface: #171c24;
+  --bg-subtle: #1e242e;
+  --bg-canvas: #0b0e12;
+  --bg-hover: rgba(220, 230, 245, 0.065);
+  --bg-active: #1f334a;
+  --border: #262e3a;
+  --border-strong: #394456;
+  --text-primary: #e4e9f0;
+  --text-secondary: #9ba7b8;
+  --text-muted: #6e7a8c;
+  --accent: #5298e0;
+  --accent-hover: #67a8ea;
+  --accent-soft: #1b2f45;
+  --accent-fg: #0b1118;
+  --danger: #e26b62;
+  --danger-soft: #3a1f1e;
+  --success: #48b87d;
+  --success-soft: #163024;
+  --warn: #e0a64c;
+  --warn-soft: #342712;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-page: 0 8px 30px rgba(0, 0, 0, 0.5), 0 1px 4px rgba(0, 0, 0, 0.4);
+  --shadow-modal: 0 24px 70px rgba(0, 0, 0, 0.65);
+  --code-bg: #1e242f;
+  --table-head: #1d232d;
+  --quote-border: #5298e0;
+  --scrollbar: rgba(160, 175, 195, 0.2);
+  --scrollbar-hover: rgba(160, 175, 195, 0.36);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-hover);
+}
+
+/* PDF.js selectable textLayer */
+.pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  opacity: 1;
+  line-height: 1;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 2;
+}
+.pdf-text-layer span,
+.pdf-text-layer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+.pdf-text-layer ::selection {
+  background: rgba(36, 94, 160, 0.28);
+}
+.pdf-text-layer mark.search-hit {
+  background: rgba(250, 204, 21, 0.55);
+  color: transparent;
+  border-radius: 2px;
+}
+.pdf-text-layer mark.search-hit-active {
+  background: rgba(249, 115, 22, 0.65);
+  color: transparent;
+  border-radius: 2px;
+}
+
+/* Academic Translation Typography */
+.sciread-prose {
+  font-family: "Georgia", "Source Serif 4", "Noto Serif SC", "Songti SC", "Microsoft YaHei UI", system-ui, serif;
+  line-height: 1.82;
+  letter-spacing: 0.01em;
+  color: var(--text-primary);
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+.sciread-prose h1,
+.sciread-prose h2,
+.sciread-prose h3,
+.sciread-prose h4 {
+  font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  font-weight: 650;
+  line-height: 1.38;
+  color: var(--text-primary);
+  margin: 1.25em 0 0.55em;
+}
+.sciread-prose h1 {
+  font-size: 1.48em;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.28em;
+  margin-top: 0.2em;
+}
+.sciread-prose h2 {
+  font-size: 1.26em;
+}
+.sciread-prose h3 {
+  font-size: 1.1em;
+}
+.sciread-prose p {
+  margin: 0.72em 0;
+  text-align: justify;
+}
+.sciread-prose ul,
+.sciread-prose ol {
+  padding-left: 1.5em;
+  margin: 0.65em 0;
+}
+.sciread-prose li {
+  margin: 0.28em 0;
+}
+.sciread-prose blockquote {
+  margin: 0.9em 0;
+  padding: 0.55em 1em;
+  border-left: 3px solid var(--quote-border);
+  background: var(--bg-subtle);
+  border-radius: 0 6px 6px 0;
+  color: var(--text-secondary);
+}
+.sciread-prose table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1em 0;
+  font-size: 0.92em;
+  font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  display: block;
+  overflow-x: auto;
+}
+.sciread-prose th,
+.sciread-prose td {
+  border: 1px solid var(--border-strong);
+  padding: 0.48em 0.75em;
+  text-align: left;
+  vertical-align: top;
+}
+.sciread-prose th {
+  background: var(--table-head);
+  font-weight: 600;
+}
+.sciread-prose code {
+  font-family: "Cascadia Code", "Consolas", "JetBrains Mono", monospace;
+  font-size: 0.87em;
+  background: var(--code-bg);
+  padding: 0.14em 0.38em;
+  border-radius: 4px;
+}
+.sciread-prose pre {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.85em 1em;
+  overflow-x: auto;
+  margin: 0.9em 0;
+}
+.sciread-prose pre code {
+  background: none;
+  padding: 0;
+}
+.sciread-prose hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 1.4em 0;
+}
+.sciread-prose .katex-display-wrap {
+  margin: 0.9em 0;
+  padding: 0.55em 0.75em;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-subtle) 55%, transparent);
+}
+.sciread-prose .katex-display {
+  margin: 0.15em 0;
+}
+.sciread-prose .katex {
+  font-size: 1.06em;
+  color: var(--text-primary);
+}
+.sciread-prose .uncertain-badge {
+  display: inline-block;
+  font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  font-size: 0.82em;
+  font-weight: 500;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  border-radius: 5px;
+  padding: 0.05em 0.42em;
+  margin: 0 0.15em;
+}
+.sciread-prose .math-fallback {
+  color: var(--warn);
+  background: var(--warn-soft);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+@keyframes sciread-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.2; }
+}
+.streaming-caret::after {
+  content: "▍";
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--accent);
+  animation: sciread-pulse 0.85s ease-in-out infinite;
+  font-family: system-ui, sans-serif;
+}
+
+/* Smooth fade-in */
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-fade-in {
+  animation: fadeIn 180ms ease-out;
+}
