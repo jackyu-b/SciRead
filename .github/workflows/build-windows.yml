@@ -3,7 +3,7 @@ name: Build Windows Portable
 on:
   push:
     branches: ["main", "master"]
-    tags: ["v*"]
+    tags: ["v0.*", "v1.*", "qt-v*"]
   pull_request:
     branches: ["main", "master"]
   workflow_dispatch:
@@ -58,7 +58,7 @@ jobs:
           retention-days: 30
 
       - name: Attach to GitHub Release (on tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v0.') || startsWith(github.ref, 'refs/tags/v1.') || startsWith(github.ref, 'refs/tags/qt-v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/SciRead-win64-portable.zip
