@@ -87,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication([APP_NAME, *args])
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(APP_NAME)
+    # Use Fusion so custom QSS renders consistently across Windows 11 and Linux/WSL2
+    # (prevents broken QSpinBox button frames and missing QComboBox arrows in windows11 style).
+    app.setStyle("Fusion")
 
     from sciread.ui.main_window import MainWindow
 

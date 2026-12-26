@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from PySide6.QtGui import QColor, QPalette
+
 LIGHT_QSS = """
 QMainWindow, QDialog {
     background-color: #f4f2ec;
@@ -76,12 +78,8 @@ QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit, QTextEdit {
     padding: 3px 7px;
     selection-background-color: #c7dff5;
 }
-QComboBox:focus, QSpinBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {
+QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {
     border-color: #3a72a4;
-}
-QComboBox::drop-down {
-    border: none;
-    width: 20px;
 }
 QSplitter::handle {
     background-color: #dfdace;
@@ -225,7 +223,7 @@ QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit, QTextEdit {
     color: #dce1e8;
     selection-background-color: #2d557a;
 }
-QComboBox:focus, QSpinBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {
+QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {
     border-color: #6ea8dc;
 }
 QSplitter::handle {
@@ -304,3 +302,72 @@ QScrollArea#pdfScroll {
 
 def get_stylesheet(theme: str) -> str:
     return DARK_QSS if theme == "dark" else LIGHT_QSS
+
+
+def get_palette(theme: str) -> QPalette:
+    """Return an explicit light/dark QPalette so OS dark mode cannot leak into widgets."""
+    p = QPalette()
+    if theme == "dark":
+        window = QColor("#181b21")
+        base = QColor("#232832")
+        alt_base = QColor("#1f242c")
+        button = QColor("#282e38")
+        text = QColor("#dce1e8")
+        disabled_text = QColor("#6b7482")
+        highlight = QColor("#2c5e8a")
+        accent = QColor("#4a8bc2")
+        light = QColor("#4a5568")
+        midlight = QColor("#3a4252")
+        mid = QColor("#4f5a6e")
+        dark = QColor("#14171c")
+        shadow = QColor("#0d0f13")
+        tooltip_base = QColor("#282e38")
+        placeholder = QColor("#7e8794")
+        link = QColor("#6ea8dc")
+    else:
+        window = QColor("#f4f2ec")
+        base = QColor("#ffffff")
+        alt_base = QColor("#faf9f5")
+        button = QColor("#f0ede6")
+        text = QColor("#1f252c")
+        disabled_text = QColor("#9ba1a8")
+        highlight = QColor("#2c5e8a")
+        accent = QColor("#2c5e8a")
+        light = QColor("#ffffff")
+        midlight = QColor("#e8e4da")
+        mid = QColor("#b8b09e")
+        dark = QColor("#8d8575")
+        shadow = QColor("#6b6457")
+        tooltip_base = QColor("#faf9f5")
+        placeholder = QColor("#8c949e")
+        link = QColor("#2c5e8a")
+
+    p.setColor(QPalette.ColorRole.Window, window)
+    p.setColor(QPalette.ColorRole.WindowText, text)
+    p.setColor(QPalette.ColorRole.Base, base)
+    p.setColor(QPalette.ColorRole.AlternateBase, alt_base)
+    p.setColor(QPalette.ColorRole.ToolTipBase, tooltip_base)
+    p.setColor(QPalette.ColorRole.ToolTipText, text)
+    p.setColor(QPalette.ColorRole.Text, text)
+    p.setColor(QPalette.ColorRole.Button, button)
+    p.setColor(QPalette.ColorRole.ButtonText, text)
+    p.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
+    p.setColor(QPalette.ColorRole.Highlight, highlight)
+    p.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    p.setColor(QPalette.ColorRole.Link, link)
+    p.setColor(QPalette.ColorRole.Light, light)
+    p.setColor(QPalette.ColorRole.Midlight, midlight)
+    p.setColor(QPalette.ColorRole.Mid, mid)
+    p.setColor(QPalette.ColorRole.Dark, dark)
+    p.setColor(QPalette.ColorRole.Shadow, shadow)
+    p.setColor(QPalette.ColorRole.PlaceholderText, placeholder)
+    if hasattr(QPalette.ColorRole, "Accent"):
+        p.setColor(QPalette.ColorRole.Accent, accent)
+
+    for role in (
+        QPalette.ColorRole.WindowText,
+        QPalette.ColorRole.Text,
+        QPalette.ColorRole.ButtonText,
+    ):
+        p.setColor(QPalette.ColorGroup.Disabled, role, disabled_text)
+    return p

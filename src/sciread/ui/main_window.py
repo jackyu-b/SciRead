@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QByteArray, QSize, Qt, QThreadPool, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -43,7 +44,7 @@ from sciread.prompts import build_prompt_hash
 from sciread.translator import TranslationResult
 from sciread.ui.pdf_viewer import PdfViewer
 from sciread.ui.settings_dialog import SettingsDialog
-from sciread.ui.theme import get_stylesheet
+from sciread.ui.theme import get_palette, get_stylesheet
 from sciread.ui.trans_viewer import TranslationViewer
 from sciread.workers import PdfRenderWorker, TranslateWorker
 
@@ -400,6 +401,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Config/Theme sync
     def _apply_theme(self, theme: str) -> None:
         t = "dark" if theme == "dark" else "light"
+        app = QApplication.instance()
+        if app is not None:
+            app.setPalette(get_palette(t))
         self.setStyleSheet(get_stylesheet(t))
         self._pdf_viewer.set_theme(t)
         self._trans_viewer.set_theme(t)
