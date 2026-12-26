@@ -6,7 +6,7 @@
  * can plug in cleanly without changing callers or full-page translation flow.
  */
 
-import { cleanText, joinBlockLines, type RawPdfSpan } from "./pdfExtractor.ts";
+import { cleanText, isAcademicMetadataBlock, joinBlockLines, type RawPdfSpan } from "./pdfExtractor.ts";
 
 export type LayoutLabel =
   | "paragraph_title"
@@ -126,17 +126,47 @@ function areaRatioInside(inner: LayoutBox, outer: LayoutBox): number {
 export function refineLayoutBoxes(rawBoxes: LayoutBox[], pageWidth: number): LayoutBox[] {
   if (rawBoxes.length === 0) return [];
 
-  // 1) Deduplicate high-IoU same-label boxes
+  // 1) Deduplicate high-IoU same-label boxes (prefer fuller width when scores are close,
+  //    avoiding Dai 2021 author line truncation where narrower 0.60 box beats wider 0.50 box!)
   const sortedByScore = [...rawBoxes].sort((a, b) => b.score - a.score);
   const deduped: LayoutBox[] = [];
   for (const b of sortedByScore) {
-    const dup = deduped.some(
+    const dupIdx = deduped.findIndex(
       (k) =>
         k.label === b.label &&
         (boxIoU(k, b) > 0.55 || areaRatioInside(b, k) > 0.85),
     );
-    if (!dup) deduped.push({ ...b, bbox: [...b.bbox] as [number, number, number, number] });
+    if (dupIdx === -1) {
+      deduped.push({ ...b, bbox: [...b.bbox] as [number, number, number, number] });
+    } else {
+      const k = deduped[dupIdx];
+      // If the lower-score duplicate is a thin single/double-line text box that fully covers `k`
+      // and extends substantially wider, keep its wider horizontal span.
+      if (
+        k.label === "text" &&
+        Math.max(boxH(k), boxH(b)) <= 45 &&
+        areaRatioInside(k, b) > 0.8 &&
+        boxW(b) > boxW(k) * 1.15 &&
+        k.score - b.score < 0.2
+      ) {
+        k.bbox = [
+          Math.min(k.bbox[0], b.bbox[0]),
+          Math.min(k.bbox[1], b.bbox[1]),
+          Math.max(k.bbox[2], b.bbox[2]),
+          Math.max(k.bbox[3], b.bbox[3]),
+        ];
+      }
+    }
   }
+
+  // 1b) Drop low-confidence giant `abstract` boxes that swallow multiple higher-confidence `text` boxes
+  //     (fixes PP-DocLayout-S false-positive right-column abstract on Wiley Dai 2021 p.1!)
+  const confidentTexts = deduped.filter((b) => b.label === "text" && b.score >= 0.65);
+  const cleanedDeduped = deduped.filter((b) => {
+    if (b.label !== "abstract" || b.score >= 0.62) return true;
+    const enclosedTexts = confidentTexts.filter((t) => areaRatioInside(t, b) > 0.6).length;
+    return enclosedTexts < 2;
+  });
 
   // 2) Merge overlapping / horizontally adjacent same-line text fragments
   const mergeSameLineFragments = (items: LayoutBox[]): LayoutBox[] => {
@@ -165,7 +195,9 @@ export function refineLayoutBoxes(rawBoxes: LayoutBox[], pageWidth: number): Lay
             // Avoid merging two distinct columns (gutter is typically >= 16-24pt & boxes are tall paragraphs)
             const looksLikeTwoColumns = maxH > 55 && hGap > Math.max(10, pageWidth * 0.02);
             const sameThinLine = minH > 0 && vOv / minH >= 0.58 && maxH <= 38;
-            const sameWideBand = minH > 0 && vOv / minH >= 0.72 && hGap < 8;
+            // Never merge two tall `abstract` blocks sideways across columns
+            const sameWideBand =
+              cur.label !== "abstract" && minH > 0 && vOv / minH >= 0.72 && hGap < 8;
             const maxLineGap = maxH <= 26 ? Math.max(52, maxH * 4.0) : Math.max(24, maxH * 2.2);
 
             if (!looksLikeTwoColumns && ((sameThinLine && hGap <= maxLineGap) || sameWideBand)) {
@@ -191,7 +223,7 @@ export function refineLayoutBoxes(rawBoxes: LayoutBox[], pageWidth: number): Lay
     return list;
   };
 
-  let refined = mergeSameLineFragments(deduped);
+  let refined = mergeSameLineFragments(cleanedDeduped);
 
   // 3) Drop tiny inline formula boxes sandwiched inside a single horizontal prose line
   //    (they break sentences into pieces; keep real display formulas untouched!)
@@ -246,14 +278,19 @@ export function refineLayoutBoxes(rawBoxes: LayoutBox[], pageWidth: number): Lay
  * - When a full-width spanning block prevents a clean X-cut, splits horizontally into Y-bands first
  *   and recurses (where each multi-column band immediately gets X-cut left-before-right!).
  */
-export function orderLayoutBoxesXYCut(boxes: LayoutBox[]): LayoutBox[] {
+export function orderLayoutBoxesXYCut(boxes: LayoutBox[], pageWidth?: number): LayoutBox[] {
   const headers = boxes
     .filter((b) => HEADER_CLASSES.has(b.label))
     .sort((a, b) => a.bbox[1] - b.bbox[1] || a.bbox[0] - b.bbox[0]);
   const footers = boxes
     .filter((b) => FOOTER_CLASSES.has(b.label))
     .sort((a, b) => a.bbox[1] - b.bbox[1] || a.bbox[0] - b.bbox[0]);
-  const body = boxes.filter((b) => !HEADER_CLASSES.has(b.label) && !FOOTER_CLASSES.has(b.label));
+  const footnotes = boxes
+    .filter((b) => b.label === "footnote")
+    .sort((a, b) => a.bbox[1] - b.bbox[1] || a.bbox[0] - b.bbox[0]);
+  const body = boxes.filter(
+    (b) => !HEADER_CLASSES.has(b.label) && !FOOTER_CLASSES.has(b.label) && b.label !== "footnote",
+  );
 
   const mergeIntervals = (intervals: Array<[number, number]>, minGap: number): Array<[number, number]> => {
     const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
@@ -340,10 +377,38 @@ export function orderLayoutBoxesXYCut(boxes: LayoutBox[]): LayoutBox[] {
     });
   };
 
-  // Start with Y-cut check first at the top page level only when spanning header/abstract/title/figure exists,
-  // otherwise X-cut separates full-height left/right columns cleanly even if paragraphs misalign horizontally!
-  const orderedBody = xyCut(body, true);
-  return [...headers, ...orderedBody, ...footers];
+  // Handle upper-left wide shaded `abstract` beside a narrow right continuation column (e.g. Wiley):
+  // emitting title/author + abstract first unlocks a clean vertical X-cut between the full left column
+  // (1. Introduction) and the entire right column (narrow upper wrap-around + wide lower continuation).
+  const estPageW =
+    pageWidth && pageWidth > 0 ? pageWidth : Math.max(1, ...boxes.map((b) => b.bbox[2]));
+  const wideLeftAbstract = body.find(
+    (b) =>
+      b.label === "abstract" &&
+      b.bbox[0] < estPageW * 0.2 &&
+      b.bbox[2] > estPageW * 0.52 &&
+      b.bbox[2] < estPageW * 0.72 &&
+      body.some(
+        (other) =>
+          other !== b &&
+          !SKIP_VISUAL_CLASSES.has(other.label) &&
+          other.bbox[0] > b.bbox[2] + 4 &&
+          vertOverlap(b, other) > 20,
+      ),
+  );
+
+  let orderedBody: LayoutBox[];
+  if (wideLeftAbstract) {
+    const frontAbove = body
+      .filter((b) => b !== wideLeftAbstract && b.bbox[3] <= wideLeftAbstract.bbox[1] + 2)
+      .sort((a, b) => a.bbox[1] - b.bbox[1] || a.bbox[0] - b.bbox[0]);
+    const aboveSet = new Set<LayoutBox>([...frontAbove, wideLeftAbstract]);
+    const rest = body.filter((b) => !aboveSet.has(b));
+    orderedBody = [...frontAbove, wideLeftAbstract, ...xyCut(rest, true)];
+  } else {
+    orderedBody = xyCut(body, true);
+  }
+  return [...headers, ...orderedBody, ...footnotes, ...footers];
 }
 
 function joinSpansToText(spans: RawPdfSpan[]): string {
@@ -404,14 +469,38 @@ export function fuseLayoutWithSpans(
   rawBoxes: LayoutBox[],
   spans: RawPdfSpan[],
   pageWidth: number,
+  pageHeight?: number,
 ): FusedRegion[] {
   const refined = refineLayoutBoxes(rawBoxes, pageWidth);
-  const ordered = orderLayoutBoxesXYCut(refined);
+  const ordered = orderLayoutBoxesXYCut(refined, pageWidth);
   const validSpans = spans.filter((s) => cleanText(s.str).length > 0);
   const assigned = new Array<boolean>(validSpans.length).fill(false);
 
-  const regions: FusedRegion[] = [];
-  let orderCounter = 0;
+  const effPageH =
+    pageHeight && pageHeight > 0
+      ? pageHeight
+      : Math.max(
+          ...refined.map((b) => b.bbox[3]),
+          ...validSpans.map((s) => s.y1),
+          782,
+        );
+
+  // Estimate dominant body font size from spans
+  const fontBuckets = new Map<number, number>();
+  for (const sp of validSpans) {
+    const k = Math.round(sp.fontSize * 2) / 2;
+    fontBuckets.set(k, (fontBuckets.get(k) ?? 0) + sp.str.trim().length);
+  }
+  let bodyFontSize = 10;
+  let bestCount = -1;
+  for (const [fs, cnt] of fontBuckets) {
+    if (cnt > bestCount) {
+      bestCount = cnt;
+      bodyFontSize = fs;
+    }
+  }
+
+  const regions: Array<FusedRegion & { avgFont: number }> = [];
 
   // Mark spans inside visual/noise boxes as assigned first so they never leak into adjacent prose!
   for (const b of ordered) {
@@ -460,19 +549,50 @@ export function fuseLayoutWithSpans(
 
     if (!text && !isFormula) continue;
 
-    orderCounter++;
+    let fSum = 0;
+    let fWeight = 0;
+    for (const sp of matched) {
+      const w = Math.max(1, sp.str.trim().length);
+      fSum += sp.fontSize * w;
+      fWeight += w;
+    }
+    const avgFont = fWeight > 0 ? fSum / fWeight : bodyFontSize;
+
+    // Reclassify mislabeled bottom-of-page author/affiliation/ORCID/copyright/DOI `text` blocks
+    // as `footnote` so they never break sentence flow between left & right columns.
+    const effLabel: LayoutLabel =
+      b.label === "text" &&
+      isAcademicMetadataBlock(text, y0, effPageH, avgFont, bodyFontSize)
+        ? "footnote"
+        : b.label;
+
     regions.push({
-      order: orderCounter,
-      label: b.label,
+      order: 0,
+      label: effLabel,
       score: b.score,
       bbox: b.bbox,
       text,
       isFormula,
       isProtectedVisual,
+      avgFont,
     });
   }
 
-  return regions;
+  // Keep footnotes (both model-detected and reclassified metadata) cleanly after the main body.
+  const mainRegions = regions.filter((r) => r.label !== "footnote");
+  const footnoteRegions = regions
+    .filter((r) => r.label === "footnote")
+    .sort((a, b) => a.bbox[1] - b.bbox[1] || a.bbox[0] - b.bbox[0]);
+
+  return [...mainRegions, ...footnoteRegions].map((r, idx) => ({
+    order: idx + 1,
+    label: r.label,
+    score: r.score,
+    bbox: r.bbox,
+    text: r.text,
+    isFormula: r.isFormula,
+    isProtectedVisual: r.isProtectedVisual,
+  }));
 }
 
 /**

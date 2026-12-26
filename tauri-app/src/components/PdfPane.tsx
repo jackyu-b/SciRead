@@ -23,6 +23,7 @@ import {
   extractFromSpans,
   pdfjsItemsToSpans,
   renderPdfPageToDataUrl,
+  withPageRenderLock,
   type RawPdfSpan,
 } from "../lib/pdfExtractor";
 import { formatPageLabel, pickDominantPage, type PageRectMetric } from "../lib/pageTracker";
@@ -113,13 +114,18 @@ function PdfPageCanvas({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textLayerRef = useRef<HTMLDivElement>(null);
   const renderTaskRef = useRef<RenderTask | null>(null);
-  const [renderedKey, setRenderedKey] = useState("");
+  const renderedKeyRef = useRef("");
+  const renderedDocRef = useRef<PDFDocumentProxy | null>(null);
 
   const displayW = Math.max(1, Math.round(baseWidth * scale));
   const displayH = Math.max(1, Math.round(baseHeight * scale));
 
   useEffect(() => {
     if (!shouldRender) return;
+    if (renderedDocRef.current !== pdfDoc) {
+      renderedDocRef.current = pdfDoc;
+      renderedKeyRef.current = "";
+    }
     const key = `${pageIndex}@${Math.round(scale * 100)}`;
     let cancelled = false;
 
@@ -146,30 +152,49 @@ function PdfPageCanvas({
         const maxSide = 4096;
         let actualDpr = dpr;
         if (Math.max(vp.width, vp.height) > maxSide) {
-          actualDpr = Math.max(1, (maxSide / Math.max(cssVp.width, cssVp.height)));
+          actualDpr = Math.max(1, maxSide / Math.max(cssVp.width, cssVp.height));
         }
         const renderVp = page.getViewport({ scale: scale * actualDpr });
 
-        if (renderTaskRef.current) {
-          renderTaskRef.current.cancel();
-          renderTaskRef.current = null;
-        }
+        if (renderedKeyRef.current !== key) {
+          await withPageRenderLock(page, async () => {
+            if (cancelled) return;
+            // Cancel and await previous render before clearing/resizing canvas
+            const prevTask = renderTaskRef.current;
+            if (prevTask) {
+              renderTaskRef.current = null;
+              prevTask.cancel();
+              try {
+                await prevTask.promise;
+              } catch {
+                // ignore RenderingCancelledException
+              }
+            }
+            if (cancelled) return;
 
-        if (renderedKey !== key) {
-          canvas.width = Math.max(1, Math.round(renderVp.width));
-          canvas.height = Math.max(1, Math.round(renderVp.height));
-          canvas.style.width = `${cssVp.width}px`;
-          canvas.style.height = `${cssVp.height}px`;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) return;
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
+            canvas.width = Math.max(1, Math.round(renderVp.width));
+            canvas.height = Math.max(1, Math.round(renderVp.height));
+            canvas.style.width = `${cssVp.width}px`;
+            canvas.style.height = `${cssVp.height}px`;
+            const ctx = canvas.getContext("2d", { alpha: false });
+            if (!ctx) return;
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-          const task = page.render({ canvasContext: ctx, viewport: renderVp });
-          renderTaskRef.current = task;
-          await task.promise;
+            const task = page.render({ canvasContext: ctx, viewport: renderVp });
+            renderTaskRef.current = task;
+            try {
+              await task.promise;
+            } finally {
+              if (renderTaskRef.current === task) {
+                renderTaskRef.current = null;
+              }
+            }
+            if (!cancelled) {
+              renderedKeyRef.current = key;
+            }
+          });
           if (cancelled) return;
-          setRenderedKey(key);
         }
 
         // Render selectable text layer
@@ -263,7 +288,7 @@ function PdfPageCanvas({
         renderTaskRef.current = null;
       }
     };
-  }, [pdfDoc, pageIndex, scale, shouldRender, searchQuery, renderedKey]);
+  }, [pdfDoc, pageIndex, scale, shouldRender, searchQuery]);
 
   return (
     <div
@@ -830,25 +855,27 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
     async (pageIndex: number, targetDim = 480) => {
       if (!pdfDoc) throw new Error("尚未打开 PDF 文档");
       const page = await pdfDoc.getPage(pageIndex + 1);
-      const baseVp = page.getViewport({ scale: 1.0 });
-      const scale = targetDim / Math.max(baseVp.width, baseVp.height, 1);
-      const vp = page.getViewport({ scale });
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(vp.width));
-      canvas.height = Math.max(1, Math.round(vp.height));
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("无法创建版面分析画布");
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      return {
-        rgba: new Uint8ClampedArray(imgData.data.buffer),
-        imgW: canvas.width,
-        imgH: canvas.height,
-        pageW: baseVp.width,
-        pageH: baseVp.height,
-      };
+      return withPageRenderLock(page, async () => {
+        const baseVp = page.getViewport({ scale: 1.0 });
+        const scale = targetDim / Math.max(baseVp.width, baseVp.height, 1);
+        const vp = page.getViewport({ scale });
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(vp.width));
+        canvas.height = Math.max(1, Math.round(vp.height));
+        const ctx = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
+        if (!ctx) throw new Error("无法创建版面分析画布");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport: vp, intent: "print" }).promise;
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        return {
+          rgba: new Uint8ClampedArray(imgData.data.buffer),
+          imgW: canvas.width,
+          imgH: canvas.height,
+          pageW: baseVp.width,
+          pageH: baseVp.height,
+        };
+      });
     },
     [pdfDoc],
   );

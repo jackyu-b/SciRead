@@ -622,87 +622,25 @@ async fn call_mymemory_mt(client: &Client, text: &str) -> Result<String, Transla
     Ok(parts.join(""))
 }
 
-static BING_IG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"IG:"([A-F0-9]+)""#).expect("valid bing IG regex"));
-static BING_IID_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"data-iid="([^"]+)""#).expect("valid bing IID regex"));
-static BING_PARAMS_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"params_AbusePreventionHelper\s*=\s*\[(\d+),"([^"]+)""#)
-        .expect("valid bing params regex")
-});
-
 async fn call_bing_mt(client: &Client, text: &str) -> Result<String, TranslationError> {
+    // Microsoft Edge/Bing unauthenticated translate endpoint (no IG/IID/cookie scraping,
+    // avoids legacy www.bing.com/ttranslatev3 HTTP 403 anti-bot blocks).
     let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
-    let page_resp = client
-        .get("https://www.bing.com/translator")
-        .header("User-Agent", ua)
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .send()
-        .await
-        .map_err(|e| TranslationError::new(format!("Bing 翻译连接失败：{e}"), "network", true))?;
-
-    if !page_resp.status().is_success() {
-        return Err(TranslationError::new(
-            format!("Bing 翻译页面返回异常 ({})", page_resp.status().as_u16()),
-            "api",
-            true,
-        ));
-    }
-    let final_url = page_resp.url().clone();
-    let cookie_header: String = page_resp
-        .headers()
-        .get_all("set-cookie")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(|s| s.split(';').next())
-        .collect::<Vec<_>>()
-        .join("; ");
-    let html = page_resp
-        .text()
-        .await
-        .map_err(|e| TranslationError::new(format!("读取 Bing 页面失败：{e}"), "network", true))?;
-
-    let ig = BING_IG_RE
-        .captures(&html)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-        .ok_or_else(|| TranslationError::new("未能解析 Bing IG 令牌。", "api", false))?;
-    let iid = BING_IID_RE
-        .captures(&html)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-        .ok_or_else(|| TranslationError::new("未能解析 Bing IID 令牌。", "api", false))?;
-    let (key, token) = BING_PARAMS_RE
-        .captures(&html)
-        .and_then(|c| Some((c.get(1)?.as_str().to_string(), c.get(2)?.as_str().to_string())))
-        .ok_or_else(|| TranslationError::new("未能解析 Bing 验证参数。", "api", false))?;
-
-    let host = final_url.host_str().unwrap_or("www.bing.com");
-    let post_url = format!("https://{host}/ttranslatev3?isVertical=1&IG={ig}&IID={iid}.1");
-    let chunks = split_chunks_for_mt(text, 900);
+    let chunks = split_chunks_for_mt(text, 3500);
     let mut parts = Vec::with_capacity(chunks.len());
 
     for chunk in chunks {
-        let mut req = client
-            .post(&post_url)
+        let resp = client
+            .post("https://edge.microsoft.com/translate/translatetext?to=zh-Hans&isEnterpriseClient=false")
             .header("User-Agent", ua)
-            .header("Origin", format!("https://{host}"))
-            .header("Referer", final_url.as_str())
-            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-            .form(&[
-                ("fromLang", "auto-detect"),
-                ("to", "zh-Hans"),
-                ("text", chunk.as_str()),
-                ("key", key.as_str()),
-                ("token", token.as_str()),
-            ]);
-        if !cookie_header.is_empty() {
-            req = req.header("Cookie", &cookie_header);
-        }
-        let resp = req
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(&json!([chunk]))
             .send()
             .await
-            .map_err(|e| TranslationError::new(format!("Bing 翻译请求失败：{e}"), "network", true))?;
+            .map_err(|e| {
+                TranslationError::new(format!("Bing 翻译连接失败：{e}"), "network", true)
+            })?;
         if !resp.status().is_success() {
             return Err(TranslationError::new(
                 format!("Bing 翻译返回异常状态 ({})", resp.status().as_u16()),

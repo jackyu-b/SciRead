@@ -90,4 +90,74 @@ import {
   assert.equal(mtSegs[2].kind, "formula", "MT must keep display formula as protected crop segment");
 }
 
+// 5. Wiley-style front page: wide upper-left abstract + narrow right continuation column
+//    + bottom-left author/affiliation/ORCID/copyright/DOI misclassified as `text` by PP-DocLayout-S
+{
+  const boxes = [
+    { label: "header", score: 0.75, bbox: [51, 28, 136, 38] },
+    { label: "doc_title", score: 0.63, bbox: [50, 72, 460, 92] },
+    { label: "text", score: 0.63, bbox: [50, 111, 143, 124] },
+    { label: "abstract", score: 0.91, bbox: [46, 156, 364, 390] },
+    { label: "text", score: 0.76, bbox: [380, 149, 548, 280] },
+    { label: "text", score: 0.8, bbox: [379, 282, 548, 422] },
+    { label: "paragraph_title", score: 0.73, bbox: [48, 425, 121, 435] },
+    { label: "text", score: 0.95, bbox: [47, 443, 292, 564] },
+    { label: "text", score: 0.57, bbox: [47, 584, 194, 629] }, // affiliation mislabeled as text
+    { label: "text", score: 0.59, bbox: [48, 639, 290, 703] }, // ORCID/copyright mislabeled as text
+    { label: "text", score: 0.47, bbox: [50, 710, 167, 719] }, // DOI mislabeled as text
+    { label: "text", score: 0.7, bbox: [303, 424, 546, 641] },
+    { label: "text", score: 0.93, bbox: [302, 644, 547, 719] },
+    { label: "footer", score: 0.63, bbox: [308, 742, 544, 751] },
+  ];
+  const spans = [
+    { str: "PERSPECTIVE", x0: 51, y0: 30, x1: 120, y1: 37, fontSize: 8 },
+    { str: "Revisiting the Definition of Solar Cell Generations", x0: 51, y0: 74, x1: 455, y1: 90, fontSize: 20 },
+    { str: "Martina Schmid", x0: 51, y0: 112, x1: 140, y1: 123, fontSize: 12 },
+    { str: "Abstract summary sentence.", x0: 51, y0: 170, x1: 340, y1: 181, fontSize: 9.7 },
+    { str: "performance, low-cost photovoltaic product.", x0: 384, y0: 160, x1: 545, y1: 170, fontSize: 9 },
+    { str: "In recent years, this early categorization.", x0: 384, y0: 290, x1: 545, y1: 300, fontSize: 9 },
+    { str: "1. Introduction", x0: 51, y0: 426, x1: 120, y1: 435, fontSize: 11 },
+    { str: 'The third generation, of a "high', x0: 51, y0: 455, x1: 280, y1: 465, fontSize: 9 },
+    { str: "M. Schmid Faculty of Physics & CENIDE University of Duisburg-Essen Germany E-mail: m@uni-due.de", x0: 51, y0: 590, x1: 190, y1: 625, fontSize: 8 },
+    { str: "The ORCID identification number(s) for the author(s) can be found under https://doi.org/10.1002/adom.202300697 © 2023 The Authors.", x0: 51, y0: 642, x1: 286, y1: 695, fontSize: 8 },
+    { str: "DOI: 10.1002/adom.202300697", x0: 51, y0: 711, x1: 165, y1: 719, fontSize: 9 },
+    { str: "surpassing the Shockley-Queisser limit.", x0: 306, y0: 440, x1: 540, y1: 450, fontSize: 9 },
+    { str: "Given the recent development of viewpoints.", x0: 306, y0: 650, x1: 540, y1: 660, fontSize: 9 },
+    { str: "2300697 (1 of 7)", x0: 310, y0: 743, x1: 400, y1: 751, fontSize: 7 },
+  ];
+  const regions = fuseLayoutWithSpans(boxes, spans, 595.3, 782.4);
+  const llmText = buildStructuredTextForLlm(regions);
+  const idxTitle = llmText.indexOf("Revisiting the Definition");
+  const idxAbs = llmText.indexOf("Abstract summary");
+  const idxIntro = llmText.indexOf("## 1. Introduction");
+  const idxHigh = llmText.indexOf('of a "high');
+  const idxPerf = llmText.indexOf("performance, low-cost");
+  const idxSurp = llmText.indexOf("surpassing the Shockley");
+  const idxGiven = llmText.indexOf("Given the recent development");
+  const idxAffil = llmText.indexOf("M. Schmid Faculty of Physics");
+  const idxOrcid = llmText.indexOf("The ORCID identification");
+  const idxDoi = llmText.indexOf("DOI: 10.1002/adom.202300697");
+  assert.ok(idxTitle < idxAbs && idxAbs < idxIntro && idxIntro < idxHigh, "Title -> Abstract -> Intro -> left col");
+  assert.ok(idxHigh < idxPerf && idxPerf < idxSurp && idxSurp < idxGiven, "Left col flows into right col (upper narrow -> lower wide)");
+  assert.ok(idxGiven < idxAffil && idxAffil < idxOrcid && idxOrcid < idxDoi, "Author/ORCID/DOI footnotes moved cleanly after body");
+  assert.ok(!llmText.includes("2300697 (1 of 7)"), "Footer excluded");
+  assert.ok(!llmText.includes("PERSPECTIVE"), "Header excluded");
+}
+
+// 6. False-positive low-confidence giant `abstract` swallowing right column must be dropped (Dai 2021)
+{
+  const raw = [
+    { label: "text", score: 0.6, bbox: [51, 150, 320, 182] },
+    { label: "text", score: 0.5, bbox: [43, 150, 484, 178] }, // wider author line duplicate
+    { label: "abstract", score: 0.88, bbox: [48, 221, 368, 415] },
+    { label: "abstract", score: 0.51, bbox: [308, 213, 549, 727] }, // bogus right-col abstract
+    { label: "text", score: 0.72, bbox: [381, 214, 548, 365] },
+    { label: "text", score: 0.81, bbox: [303, 443, 547, 563] },
+  ];
+  const refined = refineLayoutBoxes(raw, 595.3);
+  assert.equal(refined.filter((b) => b.label === "abstract").length, 1, "Bogus low-score abstract dropped");
+  const authorBox = refined.find((b) => b.bbox[1] <= 155);
+  assert.ok(authorBox && authorBox.bbox[2] >= 480, "Wider author line span preserved during dedup");
+}
+
 console.log("ALL LAYOUT FUSION TESTS PASSED");

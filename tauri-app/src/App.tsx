@@ -589,7 +589,12 @@ export default function App() {
               const rawSpanData = await pdfRef.current.getPageRawSpans(pageIdx);
               if (cachedLayout && cachedLayout.boxes_json) {
                 const boxes = JSON.parse(cachedLayout.boxes_json);
-                fusedRegions = fuseLayoutWithSpans(boxes, rawSpanData.spans, rawSpanData.pageW);
+                fusedRegions = fuseLayoutWithSpans(
+                  boxes,
+                  rawSpanData.spans,
+                  rawSpanData.pageW,
+                  rawSpanData.pageH,
+                );
               } else {
                 const compStatus = await api.getLayoutComponentStatus();
                 if (compStatus.installed && isStillCurrent()) {
@@ -601,7 +606,12 @@ export default function App() {
                     frame.pageW,
                     frame.pageH,
                   );
-                  fusedRegions = fuseLayoutWithSpans(boxes, rawSpanData.spans, rawSpanData.pageW);
+                  fusedRegions = fuseLayoutWithSpans(
+                  boxes,
+                  rawSpanData.spans,
+                  rawSpanData.pageW,
+                  rawSpanData.pageH,
+                );
                   const structured = buildStructuredTextForLlm(fusedRegions);
                   api
                     .putPageLayout({

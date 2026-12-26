@@ -89,6 +89,49 @@ const LIST_START_RE = /^(\d+[.)]\s+|\(\d+\)\s+|[•·▪■◦–—-]\s+|[a-zA-
 const HEADING_NUM_RE =
   /^(\d+(?:\.\d+)*\.?\s+[A-Z]|[IVX]+\.\s+[A-Z]|Abstract\b|Introduction\b|Conclusion|References\b|Appendix\b)/;
 
+const STRONG_METADATA_RE =
+  /(\bDOI\s*:\s*10\.\d{4,}\/|\bORCID\s+identification\b|©\s*\d{4}\b|\bcopyright\s*©|\bCreative\s+Commons\b|\bopen\s+access\s+article\s+under\s+the\s+terms\b|\bE-?mail\s*:\s*\S+@\S+|\bCorresponding\s+authors?\b|^(?:Received|Accepted|Published\s+online)\s*:)/i;
+const AFFILIATION_HINT_RE =
+  /\b(University\s+of|Faculty\s+of|Department\s+of|School\s+of|Institute\s+of|College\s+of|Academy\s+of|National\s+Laboratory|Polytechnic|Research\s+Center|Research\s+Centre|Centre\s+for|Center\s+for)\b/i;
+
+/**
+ * Identify bottom-of-page academic metadata blocks (author affiliations,
+ * correspondence/e-mail, ORCID, copyright/open-access notice, DOI) so they
+ * can be moved to the end as footnotes instead of interrupting column flow.
+ */
+export function isAcademicMetadataBlock(
+  text: string,
+  y0: number,
+  pageHeight: number,
+  blockFontSize?: number,
+  bodyFontSize?: number,
+): boolean {
+  if (pageHeight <= 0 || y0 < pageHeight * 0.64) return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 900) return false;
+
+  if (STRONG_METADATA_RE.test(trimmed)) return true;
+
+  // Standalone DOI / URL line at bottom
+  if (/^https?:\/\/doi\.org\/\S+$/i.test(trimmed)) return true;
+
+  // Author affiliation block near bottom (smaller font or compact multi-line address)
+  if (y0 >= pageHeight * 0.66 && AFFILIATION_HINT_RE.test(trimmed)) {
+    const smallerFont =
+      blockFontSize !== undefined &&
+      bodyFontSize !== undefined &&
+      bodyFontSize > 0 &&
+      blockFontSize <= bodyFontSize * 0.94;
+    const looksLikeAddress =
+      /\b\d{5}\b|@\S+|\b(?:Germany|USA|United\s+States|China|UK|United\s+Kingdom|Japan|France|Switzerland|Netherlands|Sweden|Korea|Singapore|Canada|Australia)\b/i.test(
+        trimmed,
+      ) || /^[A-Z0-9]\.\s+[A-Z]|^\d+[A-Z][a-z]/.test(trimmed);
+    if (smallerFont || looksLikeAddress) return true;
+  }
+
+  return false;
+}
+
 export function cleanText(s: string): string {
   return s
     .replace(LIGATURE_RE, (ch) => LIGATURE_TABLE[ch] ?? ch)
@@ -191,9 +234,9 @@ function groupSpansIntoLines(spans: RawPdfSpan[], pageWidth: number): TextLine[]
         const prev = cur[cur.length - 1];
         const gap = sp.x0 - prev.x1;
         const gutterThreshold = Math.max(
-          16,
-          Math.min(prev.fontSize, sp.fontSize) * 2.4,
-          pageWidth * 0.032,
+          11,
+          Math.min(prev.fontSize, sp.fontSize) * 1.4,
+          pageWidth * 0.019,
         );
         if (gap > gutterThreshold) {
           segments.push([sp]);
@@ -302,7 +345,8 @@ function groupLinesIntoBlocks(lines: TextLine[], pageWidth: number): BlockItem[]
         sLines.push(line);
       } else {
         // Keep a short trailing line of a spanning paragraph (e.g. Abstract) in sLines
-        // if it has no opposite-column partner at its vertical position and sits right below a spanning line
+        // ONLY if it has no opposite-column partner, sits right below a spanning line,
+        // AND is horizontally aligned with that spanning line (never pull a narrow side column!).
         const hasPartner = isInTwoColBand(line);
         const nearAboveSpan =
           !hasPartner &&
@@ -310,7 +354,10 @@ function groupLinesIntoBlocks(lines: TextLine[], pageWidth: number): BlockItem[]
             (other) =>
               classify(other) === "S" &&
               line.y0 - other.y1 >= -2 &&
-              line.y0 - other.y1 <= Math.max(8, line.fontSize * 0.9),
+              line.y0 - other.y1 <= Math.max(8, line.fontSize * 0.9) &&
+              line.x0 >= other.x0 - 16 &&
+              line.x0 <= other.x0 + 40 &&
+              line.x1 <= other.x1 + 16,
           );
         if (nearAboveSpan) {
           sLines.push(line);
@@ -379,17 +426,49 @@ export function orderBlocksColumnAware(
     return [...blocks].sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
   }
 
-  const headers: BlockItem[] = [];
-  const footers: BlockItem[] = [];
+  const metadata: BlockItem[] = [];
   const body: BlockItem[] = [];
+
+  // Estimate dominant body font size (weighted by character count)
+  const fontBuckets = new Map<number, number>();
+  for (const b of blocks) {
+    for (const l of b.lines) {
+      const k = Math.round(l.fontSize * 2) / 2;
+      fontBuckets.set(k, (fontBuckets.get(k) ?? 0) + l.text.length);
+    }
+  }
+  let bodyFontSize = 10;
+  let bestCount = -1;
+  for (const [fs, cnt] of fontBuckets) {
+    if (cnt > bestCount) {
+      bestCount = cnt;
+      bodyFontSize = fs;
+    }
+  }
+
+  const blockAvgFont = (b: BlockItem): number => {
+    if (b.lines.length === 0) return bodyFontSize;
+    let sum = 0;
+    let w = 0;
+    for (const l of b.lines) {
+      const len = Math.max(1, l.text.length);
+      sum += l.fontSize * len;
+      w += len;
+    }
+    return w > 0 ? sum / w : bodyFontSize;
+  };
 
   if (pageHeight > 0) {
     for (const b of blocks) {
       const h = b.y1 - b.y0;
-      if (h < 28 && b.y1 < pageHeight * 0.055) {
-        headers.push(b);
-      } else if (h < 36 && b.y0 > pageHeight * 0.915) {
-        footers.push(b);
+      if (h < 28 && b.y1 < pageHeight * 0.055 && !HEADING_NUM_RE.test(b.text)) {
+        continue; // drop running header
+      } else if (h < 28 && b.y0 > pageHeight * 0.925) {
+        continue; // drop running footer / page number
+      } else if (
+        isAcademicMetadataBlock(b.text, b.y0, pageHeight, blockAvgFont(b), bodyFontSize)
+      ) {
+        metadata.push(b);
       } else {
         body.push(b);
       }
@@ -398,13 +477,13 @@ export function orderBlocksColumnAware(
     body.push(...blocks);
   }
 
-  headers.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
-  footers.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+  metadata.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
 
   const mid = pageWidth * 0.5;
   const left: BlockItem[] = [];
   const right: BlockItem[] = [];
   const span: BlockItem[] = [];
+  const leadingFrontBlocks: BlockItem[] = [];
 
   for (const b of body) {
     const w = b.x1 - b.x0;
@@ -413,6 +492,21 @@ export function orderBlocksColumnAware(
       b.x0 < mid - pageWidth * 0.04 && b.x1 > mid + pageWidth * 0.04;
     if (crosses && w > pageWidth * 0.56) {
       span.push(b);
+    } else if (
+      // Upper-left wide shaded abstract beside a narrow right continuation column (e.g. Wiley)
+      crosses &&
+      w > pageWidth * 0.45 &&
+      pageHeight > 0 &&
+      b.y0 < pageHeight * 0.38 &&
+      b.x0 < pageWidth * 0.16 &&
+      body.some(
+        (other) =>
+          other !== b &&
+          other.x0 > b.x1 + 4 &&
+          Math.min(b.y1, other.y1) - Math.max(b.y0, other.y0) > 20,
+      )
+    ) {
+      leadingFrontBlocks.push(b);
     } else if (cx < mid && b.x1 <= mid + pageWidth * 0.045) {
       left.push(b);
     } else if (cx >= mid && b.x0 >= mid - pageWidth * 0.045) {
@@ -423,7 +517,7 @@ export function orderBlocksColumnAware(
   }
 
   let hasTwoCols = false;
-  if (left.length >= 2 && right.length >= 2) {
+  if (left.length >= 1 && right.length >= 2) {
     for (const lb of left) {
       if (right.some((rb) => Math.min(lb.y1, rb.y1) - Math.max(lb.y0, rb.y0) > 8)) {
         hasTwoCols = true;
@@ -431,16 +525,31 @@ export function orderBlocksColumnAware(
       }
     }
   }
+  if (!hasTwoCols && leadingFrontBlocks.length > 0 && right.length >= 1 && left.length >= 1) {
+    hasTwoCols = true;
+  }
 
   if (!hasTwoCols) {
     const sorted = [...body].sort((a, b) =>
       Math.abs(a.y0 - b.y0) < 2 ? a.x0 - b.x0 : a.y0 - b.y0,
     );
-    return [...headers, ...sorted, ...footers];
+    return [...sorted, ...metadata];
   }
 
-  const spanSorted = [...span].sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+  // Emit front spanning blocks strictly above any upper-left abstract box first, then the abstract box itself
   const ordered: BlockItem[] = [];
+  let remainingSpan = span;
+  if (leadingFrontBlocks.length > 0) {
+    leadingFrontBlocks.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+    const minAbsY = leadingFrontBlocks[0].y0;
+    const above = span
+      .filter((sb) => sb.y1 <= minAbsY + 2)
+      .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+    remainingSpan = span.filter((sb) => sb.y1 > minAbsY + 2);
+    ordered.push(...above, ...leadingFrontBlocks);
+  }
+
+  const spanSorted = [...remainingSpan].sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
 
   const emitRegion = (yMin: number, yMax: number) => {
     const lp = left
@@ -473,16 +582,16 @@ export function orderBlocksColumnAware(
   }
   emitRegion(cursorY, 1e9);
 
-  // Deduplicate safety guard
+  // Deduplicate safety guard; keep running headers/footers out and append metadata cleanly at the end
   const seen = new Set<BlockItem>();
   const finalBody: BlockItem[] = [];
-  for (const b of [...ordered, ...left, ...right, ...span]) {
+  for (const b of [...ordered, ...left, ...right, ...span, ...leadingFrontBlocks]) {
     if (!seen.has(b)) {
       seen.add(b);
       finalBody.push(b);
     }
   }
-  return [...headers, ...finalBody, ...footers];
+  return [...finalBody, ...metadata];
 }
 
 export function extractFromSpans(
@@ -526,6 +635,33 @@ export function pdfjsItemsToSpans(
 
 import type { PDFPageProxy } from "pdfjs-dist";
 
+// Per-PDFPageProxy serialization mutex: PDF.js 4.x shares internal intent/operator/font
+// state on a single PDFPageProxy instance, so concurrent `page.render()` calls (e.g.
+// visible canvas + layout analysis + vision/crop offscreen render) can corrupt glyphs.
+const pageRenderQueues = new WeakMap<PDFPageProxy, Promise<void>>();
+
+export async function withPageRenderLock<T>(
+  page: PDFPageProxy,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = pageRenderQueues.get(page) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate);
+  pageRenderQueues.set(page, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (pageRenderQueues.get(page) === chained) {
+      pageRenderQueues.delete(page);
+    }
+  }
+}
+
 /**
  * Render a PDF.js page proxy to a balanced base64 data URL for Vision API translation.
  */
@@ -538,31 +674,33 @@ export async function renderPdfPageToDataUrl(
     quality: number;
   },
 ): Promise<{ dataUrl: string; width: number; height: number }> {
-  const baseVp = page.getViewport({ scale: 1.0 });
-  let scale = Math.max(72, Math.min(300, opts.dpi)) / 72.0;
-  const longest = Math.max(baseVp.width, baseVp.height) * scale;
-  if (longest > opts.maxDim && longest > 0) {
-    scale *= opts.maxDim / longest;
-  }
-  const viewport = page.getViewport({ scale });
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(viewport.width));
-  canvas.height = Math.max(1, Math.round(viewport.height));
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    throw new Error("无法创建离屏画布上下文");
-  }
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  await page.render({ canvasContext: ctx, viewport }).promise;
+  return withPageRenderLock(page, async () => {
+    const baseVp = page.getViewport({ scale: 1.0 });
+    let scale = Math.max(72, Math.min(300, opts.dpi)) / 72.0;
+    const longest = Math.max(baseVp.width, baseVp.height) * scale;
+    if (longest > opts.maxDim && longest > 0) {
+      scale *= opts.maxDim / longest;
+    }
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) {
+      throw new Error("无法创建离屏画布上下文");
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport, intent: "print" }).promise;
 
-  const mime = opts.format === "png" ? "image/png" : "image/jpeg";
-  const quality = Math.max(0.5, Math.min(1.0, opts.quality / 100));
-  const dataUrl =
-    opts.format === "png"
-      ? canvas.toDataURL(mime)
-      : canvas.toDataURL(mime, quality);
-  return { dataUrl, width: canvas.width, height: canvas.height };
+    const mime = opts.format === "png" ? "image/png" : "image/jpeg";
+    const quality = Math.max(0.5, Math.min(1.0, opts.quality / 100));
+    const dataUrl =
+      opts.format === "png"
+        ? canvas.toDataURL(mime)
+        : canvas.toDataURL(mime, quality);
+    return { dataUrl, width: canvas.width, height: canvas.height };
+  });
 }
 
 /**
@@ -608,30 +746,33 @@ export async function cropPdfRegionToDataUrl(
     renderScale *= maxDim / longest;
   }
 
-  const fullVp = page.getViewport({ scale: renderScale });
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(regionPdfW * renderScale));
-  canvas.height = Math.max(1, Math.round(regionPdfH * renderScale));
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    throw new Error("无法创建局部截图画布上下文");
-  }
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  return withPageRenderLock(page, async () => {
+    const fullVp = page.getViewport({ scale: renderScale });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(regionPdfW * renderScale));
+    canvas.height = Math.max(1, Math.round(regionPdfH * renderScale));
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) {
+      throw new Error("无法创建局部截图画布上下文");
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  const offsetX = -u0 * fullVp.width;
-  const offsetY = -v0 * fullVp.height;
-  await page.render({
-    canvasContext: ctx,
-    viewport: fullVp,
-    transform: [1, 0, 0, 1, offsetX, offsetY],
-  }).promise;
+    const offsetX = -u0 * fullVp.width;
+    const offsetY = -v0 * fullVp.height;
+    await page.render({
+      canvasContext: ctx,
+      viewport: fullVp,
+      transform: [1, 0, 0, 1, offsetX, offsetY],
+      intent: "print",
+    }).promise;
 
-  // PNG preserves razor-sharp thin strokes in equations; JPEG for large figure crops
-  const fmt = opts.format ?? (canvas.width * canvas.height < 600_000 ? "png" : "jpeg");
-  const mime = fmt === "png" ? "image/png" : "image/jpeg";
-  const quality = Math.max(0.6, Math.min(1.0, (opts.quality ?? 92) / 100));
-  const dataUrl =
-    fmt === "png" ? canvas.toDataURL(mime) : canvas.toDataURL(mime, quality);
-  return { dataUrl, width: canvas.width, height: canvas.height };
+    // PNG preserves razor-sharp thin strokes in equations; JPEG for large figure crops
+    const fmt = opts.format ?? (canvas.width * canvas.height < 600_000 ? "png" : "jpeg");
+    const mime = fmt === "png" ? "image/png" : "image/jpeg";
+    const quality = Math.max(0.6, Math.min(1.0, (opts.quality ?? 92) / 100));
+    const dataUrl =
+      fmt === "png" ? canvas.toDataURL(mime) : canvas.toDataURL(mime, quality);
+    return { dataUrl, width: canvas.width, height: canvas.height };
+  });
 }

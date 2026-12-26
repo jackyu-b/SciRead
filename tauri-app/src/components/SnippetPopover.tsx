@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -104,10 +104,62 @@ export function SnippetPopover({
   onOpenSettings,
 }: SnippetPopoverProps) {
   const [copied, setCopied] = useState(false);
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
-  const dragRef = useRef<{ startX: number; startY: number; ox: number; oy: number } | null>(null);
+  // Explicit viewport-clamped (left, top); null = default bottom-right anchor
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    startX: number;
+    startY: number;
+    startLeft: number;
+    startTop: number;
+  } | null>(null);
 
   const renderedHtml = useMemo(() => renderMarkdownWithKatex(markdown), [markdown]);
+
+  const clampToViewport = useCallback(
+    (left: number, top: number, rectW?: number, rectH?: number) => {
+      const margin = 12;
+      const el = panelRef.current;
+      const w = rectW ?? el?.offsetWidth ?? 460;
+      const h = rectH ?? el?.offsetHeight ?? 240;
+      const maxLeft = Math.max(margin, window.innerWidth - w - margin);
+      const maxTop = Math.max(margin, window.innerHeight - h - margin);
+      return {
+        left: Math.min(Math.max(margin, left), maxLeft),
+        top: Math.min(Math.max(margin, top), maxTop),
+      };
+    },
+    [],
+  );
+
+  // Re-clamp whenever popover grows (long paragraph streaming/loading) or viewport resizes
+  useLayoutEffect(() => {
+    if (!open) return;
+    const syncBounds = () => {
+      setPos((prev) => {
+        if (!prev) return prev;
+        const el = panelRef.current;
+        if (!el) return prev;
+        const next = clampToViewport(prev.left, prev.top, el.offsetWidth, el.offsetHeight);
+        if (Math.abs(next.left - prev.left) < 0.5 && Math.abs(next.top - prev.top) < 0.5) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
+    syncBounds();
+    window.addEventListener("resize", syncBounds);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && panelRef.current) {
+      ro = new ResizeObserver(syncBounds);
+      ro.observe(panelRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", syncBounds);
+      ro?.disconnect();
+    };
+  }, [open, markdown, error, kind, action, clampToViewport]);
 
   if (!open) return null;
 
@@ -122,36 +174,57 @@ export function SnippetPopover({
 
   const onHeaderMouseDown = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest("button")) return;
-    dragRef.current = { startX: e.clientX, startY: e.clientY, ox: offset.x, oy: offset.y };
+    e.preventDefault();
+    const el = panelRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      startLeft: rect.left,
+      startTop: rect.top,
+    };
     const onMove = (ev: MouseEvent) => {
       if (!dragRef.current) return;
-      setOffset({
-        x: dragRef.current.ox + (ev.clientX - dragRef.current.startX),
-        y: dragRef.current.oy + (ev.clientY - dragRef.current.startY),
-      });
+      const rawLeft = dragRef.current.startLeft + (ev.clientX - dragRef.current.startX);
+      const rawTop = dragRef.current.startTop + (ev.clientY - dragRef.current.startY);
+      setPos(clampToViewport(rawLeft, rawTop, el.offsetWidth, el.offsetHeight));
     };
     const onUp = () => {
       dragRef.current = null;
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
+  };
+
+  const onHeaderDoubleClick = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest("button")) return;
+    setPos(null);
   };
 
   return (
     <div
-      className="animate-fade-in fixed bottom-5 right-5 z-40 flex max-h-[72vh] w-[460px] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-2xl border"
+      ref={panelRef}
+      className="fixed z-40 flex w-[460px] max-w-[calc(100vw-1.5rem)] flex-col overflow-hidden rounded-2xl border"
       style={{
-        transform: `translate(${offset.x}px, ${offset.y}px)`,
+        ...(pos
+          ? { left: `${pos.left}px`, top: `${pos.top}px` }
+          : { bottom: "20px", right: "20px" }),
+        maxHeight: "min(72vh, calc(100vh - 68px))",
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border-strong)",
         boxShadow: "var(--shadow-modal)",
       }}
     >
-      {/* Draggable header */}
+      {/* Draggable header (double-click to reset position) */}
       <div
         onMouseDown={onHeaderMouseDown}
+        onDoubleClick={onHeaderDoubleClick}
+        title="拖动移动位置，双击重置到右下角"
         className="flex h-10 shrink-0 cursor-move items-center justify-between gap-2 border-b px-3 select-none"
         style={{
           backgroundColor: "var(--bg-header)",
@@ -307,7 +380,7 @@ export function SnippetPopover({
       </div>
 
       {/* Scrollable body */}
-      <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
         {/* Source preview */}
         {kind === "region" && imageDataUrl ? (
           <div
