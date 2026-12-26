@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  MtProvider,
   SnippetAction,
   SnippetEngine,
   SnippetKind,
@@ -36,6 +37,7 @@ interface SnippetPopoverProps {
   markdown: string;
   modelName: string;
   engine: SnippetEngine;
+  mtProvider: MtProvider;
   mtProviderLabel: string;
   fromCache: boolean;
   isLoading: boolean;
@@ -47,7 +49,11 @@ interface SnippetPopoverProps {
   fontSize: number;
   onClose: () => void;
   onCancel: () => void;
-  onSwitchAction: (action: SnippetAction, engineOverride?: SnippetEngine) => void;
+  onSwitchAction: (
+    action: SnippetAction,
+    engineOverride?: SnippetEngine,
+    mtProviderOverride?: MtProvider,
+  ) => void;
   onCustomQuestionChange: (q: string) => void;
   onSubmitCustom: () => void;
   onRetranslate: () => void;
@@ -79,6 +85,7 @@ export function SnippetPopover({
   markdown,
   modelName,
   engine,
+  mtProvider,
   mtProviderLabel,
   fromCache,
   isLoading,
@@ -248,32 +255,53 @@ export function SnippetPopover({
         </div>
 
         {kind === "text" && action === "translate" && (
-          <div
-            className="flex items-center rounded-md border p-0.5 text-[10px]"
-            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
-          >
-            <button
-              onClick={() => onSwitchAction("translate", "mt")}
-              title={`切换机器翻译 (${mtProviderLabel})`}
-              className="rounded px-1.5 py-0.5 font-medium"
-              style={{
-                backgroundColor: engine === "mt" ? "var(--accent-soft)" : "transparent",
-                color: engine === "mt" ? "var(--accent)" : "var(--text-secondary)",
-              }}
+          <div className="flex items-center gap-1">
+            {engine === "mt" && (
+              <select
+                value={mtProvider}
+                onChange={(e) =>
+                  onSwitchAction("translate", "mt", e.target.value as MtProvider)
+                }
+                title="选择机器翻译引擎（失败自动回退备用引擎）"
+                className="h-6 cursor-pointer rounded-md border px-1.5 text-[10px] font-medium outline-none"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--bg-surface)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <option value="google">Google</option>
+                <option value="bing">Bing</option>
+                <option value="mymemory">MyMemory</option>
+              </select>
+            )}
+            <div
+              className="flex items-center rounded-md border p-0.5 text-[10px]"
+              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
             >
-              MT
-            </button>
-            <button
-              onClick={() => onSwitchAction("translate", "llm")}
-              title="切换 LLM 翻译"
-              className="rounded px-1.5 py-0.5 font-medium"
-              style={{
-                backgroundColor: engine === "llm" ? "var(--accent-soft)" : "transparent",
-                color: engine === "llm" ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              LLM
-            </button>
+              <button
+                onClick={() => onSwitchAction("translate", "mt", mtProvider)}
+                title={`切换机器翻译 (${mtProviderLabel})`}
+                className="rounded px-1.5 py-0.5 font-medium"
+                style={{
+                  backgroundColor: engine === "mt" ? "var(--accent-soft)" : "transparent",
+                  color: engine === "mt" ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                MT
+              </button>
+              <button
+                onClick={() => onSwitchAction("translate", "llm")}
+                title="切换 LLM 翻译"
+                className="rounded px-1.5 py-0.5 font-medium"
+                style={{
+                  backgroundColor: engine === "llm" ? "var(--accent-soft)" : "transparent",
+                  color: engine === "llm" ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                LLM
+              </button>
+            </div>
           </div>
         )}
       </div>

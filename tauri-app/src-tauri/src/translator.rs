@@ -496,30 +496,106 @@ where
     ))
 }
 
-pub async fn translate_mt(
-    provider: &str,
-    text: &str,
-) -> Result<TranslationResult, TranslationError> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(TranslationError::new("未选中可翻译的文本。", "config", false));
+fn split_chunks_for_mt(text: &str, max_chars: usize) -> Vec<String> {
+    if text.chars().count() <= max_chars {
+        return vec![text.to_string()];
     }
-    let client = build_client(20)?;
-    let started = Instant::now();
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for sent in text.split_inclusive(|c| matches!(c, '.' | '!' | '?' | ';' | '\n')) {
+        if !cur.is_empty() && cur.chars().count() + sent.chars().count() > max_chars {
+            chunks.push(cur.trim().to_string());
+            cur.clear();
+        }
+        if sent.chars().count() > max_chars {
+            let mut sub = String::new();
+            for word in sent.split_whitespace() {
+                if !sub.is_empty() && sub.chars().count() + word.chars().count() + 1 > max_chars {
+                    chunks.push(sub.trim().to_string());
+                    sub.clear();
+                }
+                if !sub.is_empty() {
+                    sub.push(' ');
+                }
+                sub.push_str(word);
+            }
+            if !sub.trim().is_empty() {
+                cur.push_str(&sub);
+            }
+        } else {
+            cur.push_str(sent);
+        }
+    }
+    if !cur.trim().is_empty() {
+        chunks.push(cur.trim().to_string());
+    }
+    chunks
+}
 
-    if provider == "mymemory" {
-        let query_text: String = trimmed.chars().take(500).collect();
+async fn call_google_mt(
+    client: &Client,
+    client_tag: &str,
+    text: &str,
+) -> Result<String, TranslationError> {
+    let resp = client
+        .get("https://translate.googleapis.com/translate_a/single")
+        .query(&[
+            ("client", client_tag),
+            ("sl", "auto"),
+            ("tl", "zh-CN"),
+            ("dt", "t"),
+            ("q", text),
+        ])
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .send()
+        .await
+        .map_err(|e| {
+            TranslationError::new(format!("Google 机器翻译连接失败：{e}"), "network", true)
+        })?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let kind = if code == 429 { "rate_limit" } else { "api" };
+        return Err(TranslationError::new(
+            format!("Google 翻译返回异常状态 ({code})"),
+            kind,
+            code == 429 || code >= 500,
+        ));
+    }
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| TranslationError::new(format!("解析 Google 翻译响应失败：{e}"), "api", false))?;
+    let mut out = String::new();
+    if let Some(sentences) = json.get(0).and_then(|v| v.as_array()) {
+        for seg in sentences {
+            if let Some(s) = seg.get(0).and_then(|v| v.as_str()) {
+                out.push_str(s);
+            }
+        }
+    }
+    let final_text = out.trim().to_string();
+    if final_text.is_empty() {
+        return Err(TranslationError::new("Google 翻译未返回内容。", "api", false));
+    }
+    Ok(final_text)
+}
+
+async fn call_mymemory_mt(client: &Client, text: &str) -> Result<String, TranslationError> {
+    let chunks = split_chunks_for_mt(text, 450);
+    let mut parts = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
         let resp = client
             .get("https://api.mymemory.translated.net/get")
-            .query(&[("q", query_text.as_str()), ("langpair", "en|zh-CN")])
+            .query(&[("q", chunk.as_str()), ("langpair", "en|zh-CN")])
+            .header("User-Agent", "Mozilla/5.0")
             .send()
             .await
             .map_err(|e| {
-                TranslationError::new(
-                    format!("MyMemory 机器翻译连接失败：{e}（可在设置中切换为 Google 或 LLM）"),
-                    "network",
-                    true,
-                )
+                TranslationError::new(format!("MyMemory 机器翻译连接失败：{e}"), "network", true)
             })?;
         if !resp.status().is_success() {
             return Err(TranslationError::new(
@@ -536,71 +612,200 @@ pub async fn translate_mt(
             .pointer("/responseData/translatedText")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .trim();
+            .trim()
+            .to_string();
         if translated.is_empty() {
-            return Err(TranslationError::new("MyMemory 未返回译文，请重试或切换 LLM。", "api", false));
+            return Err(TranslationError::new("MyMemory 未返回译文。", "api", false));
         }
-        return Ok(TranslationResult {
-            markdown_text: translated.to_string(),
-            model_name: "MyMemory MT".to_string(),
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            mode: "mt".to_string(),
-        });
+        parts.push(translated);
     }
+    Ok(parts.join(""))
+}
 
-    // Default: Google Translate lightweight endpoint (free, zero key required)
-    let resp = client
-        .get("https://translate.googleapis.com/translate_a/single")
-        .query(&[
-            ("client", "gtx"),
-            ("sl", "auto"),
-            ("tl", "zh-CN"),
-            ("dt", "t"),
-            ("q", trimmed),
-        ])
-        .header("User-Agent", "Mozilla/5.0")
+static BING_IG_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"IG:"([A-F0-9]+)""#).expect("valid bing IG regex"));
+static BING_IID_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"data-iid="([^"]+)""#).expect("valid bing IID regex"));
+static BING_PARAMS_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"params_AbusePreventionHelper\s*=\s*\[(\d+),"([^"]+)""#)
+        .expect("valid bing params regex")
+});
+
+async fn call_bing_mt(client: &Client, text: &str) -> Result<String, TranslationError> {
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+    let page_resp = client
+        .get("https://www.bing.com/translator")
+        .header("User-Agent", ua)
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
         .send()
         .await
-        .map_err(|e| {
-            TranslationError::new(
-                format!("Google 机器翻译连接失败：{e}（若网络受限，请在设置中切换为 LLM 翻译或 MyMemory）"),
-                "network",
-                true,
-            )
-        })?;
-    if !resp.status().is_success() {
+        .map_err(|e| TranslationError::new(format!("Bing 翻译连接失败：{e}"), "network", true))?;
+
+    if !page_resp.status().is_success() {
         return Err(TranslationError::new(
-            format!("Google 翻译返回异常状态 ({})", resp.status().as_u16()),
+            format!("Bing 翻译页面返回异常 ({})", page_resp.status().as_u16()),
             "api",
             true,
         ));
     }
-    let json: Value = resp
-        .json()
+    let final_url = page_resp.url().clone();
+    let cookie_header: String = page_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let html = page_resp
+        .text()
         .await
-        .map_err(|e| TranslationError::new(format!("解析 Google 翻译响应失败：{e}"), "api", false))?;
-    let mut out = String::new();
-    if let Some(sentences) = json.get(0).and_then(|v| v.as_array()) {
-        for seg in sentences {
-            if let Some(s) = seg.get(0).and_then(|v| v.as_str()) {
-                out.push_str(s);
+        .map_err(|e| TranslationError::new(format!("读取 Bing 页面失败：{e}"), "network", true))?;
+
+    let ig = BING_IG_RE
+        .captures(&html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .ok_or_else(|| TranslationError::new("未能解析 Bing IG 令牌。", "api", false))?;
+    let iid = BING_IID_RE
+        .captures(&html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .ok_or_else(|| TranslationError::new("未能解析 Bing IID 令牌。", "api", false))?;
+    let (key, token) = BING_PARAMS_RE
+        .captures(&html)
+        .and_then(|c| Some((c.get(1)?.as_str().to_string(), c.get(2)?.as_str().to_string())))
+        .ok_or_else(|| TranslationError::new("未能解析 Bing 验证参数。", "api", false))?;
+
+    let host = final_url.host_str().unwrap_or("www.bing.com");
+    let post_url = format!("https://{host}/ttranslatev3?isVertical=1&IG={ig}&IID={iid}.1");
+    let chunks = split_chunks_for_mt(text, 900);
+    let mut parts = Vec::with_capacity(chunks.len());
+
+    for chunk in chunks {
+        let mut req = client
+            .post(&post_url)
+            .header("User-Agent", ua)
+            .header("Origin", format!("https://{host}"))
+            .header("Referer", final_url.as_str())
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .form(&[
+                ("fromLang", "auto-detect"),
+                ("to", "zh-Hans"),
+                ("text", chunk.as_str()),
+                ("key", key.as_str()),
+                ("token", token.as_str()),
+            ]);
+        if !cookie_header.is_empty() {
+            req = req.header("Cookie", &cookie_header);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| TranslationError::new(format!("Bing 翻译请求失败：{e}"), "network", true))?;
+        if !resp.status().is_success() {
+            return Err(TranslationError::new(
+                format!("Bing 翻译返回异常状态 ({})", resp.status().as_u16()),
+                "api",
+                true,
+            ));
+        }
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| TranslationError::new(format!("解析 Bing 响应失败：{e}"), "api", false))?;
+        let translated = json
+            .pointer("/0/translations/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if translated.is_empty() {
+            return Err(TranslationError::new("Bing 翻译未返回译文。", "api", false));
+        }
+        parts.push(translated);
+    }
+    Ok(parts.join("\n"))
+}
+
+pub async fn translate_mt(
+    provider: &str,
+    text: &str,
+) -> Result<TranslationResult, TranslationError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(TranslationError::new("未选中可翻译的文本。", "config", false));
+    }
+    let client = build_client(25)?;
+    let started = Instant::now();
+
+    let order: &[&str] = match provider {
+        "bing" => &["bing", "google_dict", "google_gtx", "mymemory"],
+        "mymemory" => &["mymemory", "bing", "google_dict", "google_gtx"],
+        _ => &["google_gtx", "google_dict", "bing", "mymemory"],
+    };
+
+    let mut last_err: Option<TranslationError> = None;
+    for (idx, engine) in order.iter().enumerate() {
+        let res = match *engine {
+            "bing" => call_bing_mt(&client, trimmed).await.map(|s| {
+                if idx == 0 {
+                    (s, "Bing Translator")
+                } else {
+                    (s, "Bing Translator (自动回退)")
+                }
+            }),
+            "google_gtx" => call_google_mt(&client, "gtx", trimmed).await.map(|s| {
+                if idx == 0 {
+                    (s, "Google Translate")
+                } else {
+                    (s, "Google Translate (自动回退)")
+                }
+            }),
+            "google_dict" => call_google_mt(&client, "dict-chrome-ex", trimmed).await.map(|s| {
+                if idx == 0 || (provider == "google" && idx == 1) {
+                    (s, "Google Translate")
+                } else {
+                    (s, "Google Translate (自动回退)")
+                }
+            }),
+            _ => call_mymemory_mt(&client, trimmed).await.map(|s| {
+                if idx == 0 {
+                    (s, "MyMemory MT")
+                } else {
+                    (s, "MyMemory MT (自动回退)")
+                }
+            }),
+        };
+
+        match res {
+            Ok((markdown_text, model_name)) => {
+                return Ok(TranslationResult {
+                    markdown_text,
+                    model_name: model_name.to_string(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    mode: "mt".to_string(),
+                });
+            }
+            Err(e) => {
+                last_err = Some(e);
             }
         }
     }
-    let final_text = out.trim();
-    if final_text.is_empty() {
-        return Err(TranslationError::new("机器翻译未返回内容，请重试或切换 LLM。", "api", false));
-    }
-    Ok(TranslationResult {
-        markdown_text: final_text.to_string(),
-        model_name: "Google Translate".to_string(),
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        mode: "mt".to_string(),
-    })
+
+    Err(TranslationError::new(
+        format!(
+            "{}（已自动依次尝试 Google / Bing / MyMemory 均失败，请检查网络或改用 LLM）",
+            last_err
+                .as_ref()
+                .map(|e| e.message.as_str())
+                .unwrap_or("机器翻译失败")
+        ),
+        "rate_limit",
+        true,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

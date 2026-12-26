@@ -7,6 +7,7 @@ import type {
   CacheStats,
   PdfMetaInfo,
   ReaderState,
+  MtProvider,
   SnippetAction,
   SnippetEngine,
   SnippetKind,
@@ -58,6 +59,7 @@ export const api = {
     image_data_url: string;
     custom_question: string;
     engine_override?: SnippetEngine | null;
+    mt_provider_override?: MtProvider | null;
     force_refresh: boolean;
   }) => invoke<SnippetResponse>("translate_snippet_cmd", { req }),
   onSnippetChunk: (

@@ -959,7 +959,8 @@ export function SettingsModal({
                       style={inputStyle}
                     >
                       <option value="google">Google Translate（免 Key）</option>
-                      <option value="mymemory">MyMemory MT（免 Key）</option>
+                      <option value="bing">Bing Translator（免 Key / 备用）</option>
+                      <option value="mymemory">MyMemory MT（免 Key / 备用）</option>
                     </select>
                   </label>
                   <label className="flex flex-col gap-1">
@@ -1044,6 +1045,9 @@ export function SettingsModal({
                     className="accent-[var(--accent)]"
                   />
                 </label>
+                <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+                  主机器翻译引擎限流 (429) 或不可达时，将自动按备用顺序在 Google / Bing / MyMemory 间切换；整页「文本提取」模式也可直接在顶部模型下拉框中选择「机器翻译（免费/文本）」。
+                </p>
               </div>
             </div>
           )}

@@ -180,6 +180,19 @@ fn read_pdf_bytes(path: String) -> Result<Response, String> {
     Ok(Response::new(bytes))
 }
 
+fn parse_mt_profile_id<'a>(id: &'a str, default_provider: &'a str) -> Option<&'a str> {
+    if let Some(rest) = id.strip_prefix("__mt__:") {
+        return match rest {
+            "google" | "bing" | "mymemory" => Some(rest),
+            _ => Some(default_provider),
+        };
+    }
+    if id == "__mt__" {
+        return Some(default_provider);
+    }
+    None
+}
+
 #[tauri::command]
 fn get_cached_translation(
     doc_hash: String,
@@ -189,12 +202,24 @@ fn get_cached_translation(
     state: State<'_, AppState>,
 ) -> Option<TranslateResponse> {
     let cfg = state.config.lock().clone();
-    let prof = cfg.get_active_profile()?;
-    let prompt_hash = prompts::build_prompt_hash(&mode, &cfg.preferences.custom_system_prompt);
+    let mt_opt = if mode == "text" {
+        parse_mt_profile_id(&cfg.active_profile_id, &cfg.preferences.mt_provider)
+    } else {
+        None
+    };
+    let (model_key, prompt_hash) = if let Some(provider) = mt_opt {
+        (format!("mt:{provider}"), "mt-text".to_string())
+    } else {
+        let prof = cfg.get_active_profile()?;
+        (
+            prof.model_cache_key(),
+            prompts::build_prompt_hash(&mode, &cfg.preferences.custom_system_prompt),
+        )
+    };
 
     if let Some(entry) = state
         .cache
-        .get(&doc_hash, page_index, &mode, &prof.model_cache_key(), &prompt_hash)
+        .get(&doc_hash, page_index, &mode, &model_key, &prompt_hash)
     {
         return Some(TranslateResponse {
             request_id: 0,
@@ -256,6 +281,7 @@ struct SnippetRequest {
     image_data_url: String,
     custom_question: String,
     engine_override: Option<String>, // "mt" or "llm" (text translate only)
+    mt_provider_override: Option<String>, // "google" | "bing" | "mymemory"
     force_refresh: bool,
 }
 
@@ -333,10 +359,16 @@ async fn translate_snippet_cmd(
         req.source_text.as_str()
     };
 
+    let active_mt_provider = req
+        .mt_provider_override
+        .as_deref()
+        .filter(|p| matches!(*p, "google" | "bing" | "mymemory"))
+        .unwrap_or(&cfg.preferences.mt_provider);
+
     let (engine_tag, engine_key) = if use_mt {
         (
             "mt".to_string(),
-            format!("mt:{}", cfg.preferences.mt_provider),
+            format!("mt:{active_mt_provider}"),
         )
     } else {
         let prof = pick_snippet_llm_profile(&cfg, is_region).ok_or_else(|| {
@@ -373,7 +405,7 @@ async fn translate_snippet_cmd(
     }
 
     let result = if use_mt {
-        translator::translate_mt(&cfg.preferences.mt_provider, &req.source_text).await?
+        translator::translate_mt(active_mt_provider, &req.source_text).await?
     } else {
         let prof = pick_snippet_llm_profile(&cfg, is_region)
             .cloned()
@@ -458,6 +490,74 @@ async fn translate_page_cmd(
     state: State<'_, AppState>,
 ) -> Result<TranslateResponse, translator::TranslationError> {
     let cfg = state.config.lock().clone();
+    let selected_id = req.profile_id.as_deref().unwrap_or(&cfg.active_profile_id);
+    if let Some(mt_provider) = parse_mt_profile_id(selected_id, &cfg.preferences.mt_provider) {
+        if req.mode == "vision" {
+            return Err(translator::TranslationError {
+                message: "传统机器翻译仅支持「文本提取」模式，请切换回「文本」模式或改用支持视觉输入的 LLM 模型。".to_string(),
+                kind: "vision_unsupported".to_string(),
+                retryable: false,
+            });
+        }
+        if req.source_text.trim().is_empty() {
+            return Err(translator::TranslationError {
+                message: "当前页面未提取到可用文本（可能是扫描版 PDF），请切换到「视觉识别」模式并选择视觉模型。".to_string(),
+                kind: "config".to_string(),
+                retryable: false,
+            });
+        }
+        let model_key = format!("mt:{mt_provider}");
+        let prompt_hash = "mt-text".to_string();
+        if cfg.preferences.cache_enabled && !req.force_refresh && !req.doc_hash.is_empty() {
+            if let Some(entry) =
+                state
+                    .cache
+                    .get(&req.doc_hash, req.page_index, &req.mode, &model_key, &prompt_hash)
+            {
+                return Ok(TranslateResponse {
+                    request_id: req.request_id,
+                    markdown_text: entry.markdown_text,
+                    model_name: entry.model_name,
+                    mode: entry.mode,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    elapsed_ms: entry.elapsed_ms,
+                    from_cache: true,
+                    offline_fallback: false,
+                });
+            }
+        }
+        let mt_res = translator::translate_mt(mt_provider, &req.source_text).await?;
+        if cfg.preferences.cache_enabled && !req.doc_hash.is_empty() {
+            let _ = state.cache.put(&CacheEntry {
+                doc_hash: req.doc_hash,
+                page_index: req.page_index,
+                mode: req.mode.clone(),
+                model_key,
+                prompt_hash,
+                model_name: mt_res.model_name.clone(),
+                markdown_text: mt_res.markdown_text.clone(),
+                source_chars: req.source_text.chars().count(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                elapsed_ms: mt_res.elapsed_ms,
+                created_at: 0.0,
+                updated_at: 0.0,
+            });
+        }
+        return Ok(TranslateResponse {
+            request_id: req.request_id,
+            markdown_text: mt_res.markdown_text,
+            model_name: mt_res.model_name,
+            mode: req.mode,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            elapsed_ms: mt_res.elapsed_ms,
+            from_cache: false,
+            offline_fallback: false,
+        });
+    }
+
     let prof = req
         .profile_id
         .as_deref()

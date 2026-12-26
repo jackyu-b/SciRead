@@ -179,7 +179,7 @@ impl Preferences {
         if self.snippet_engine != "llm" {
             self.snippet_engine = "mt".to_string();
         }
-        if self.mt_provider != "mymemory" {
+        if !matches!(self.mt_provider.as_str(), "google" | "bing" | "mymemory") {
             self.mt_provider = "google".to_string();
         }
         self.crop_dpi = self.crop_dpi.clamp(150, 400);
@@ -274,7 +274,9 @@ impl AppConfig {
         for p in &mut self.profiles {
             p.normalize();
         }
-        if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
+        if !self.active_profile_id.starts_with("__mt__")
+            && !self.profiles.iter().any(|p| p.id == self.active_profile_id)
+        {
             self.active_profile_id = self.profiles[0].id.clone();
         }
         self.preferences.normalize();

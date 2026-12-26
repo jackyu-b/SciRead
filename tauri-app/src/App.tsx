@@ -4,6 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type {
   AppConfig,
   FitMode,
+  MtProvider,
   NormalizedCropRect,
   ReaderState,
   ReadingMode,
@@ -128,6 +129,7 @@ export default function App() {
   const [snipMarkdown, setSnipMarkdown] = useState("");
   const [snipModelName, setSnipModelName] = useState("");
   const [snipEngine, setSnipEngine] = useState<SnippetEngine>("mt");
+  const [snipMtProvider, setSnipMtProvider] = useState<MtProvider>("google");
   const [snipFromCache, setSnipFromCache] = useState(false);
   const [snipLoading, setSnipLoading] = useState(false);
   const [snipStreaming, setSnipStreaming] = useState(false);
@@ -273,6 +275,7 @@ export default function App() {
       imageSizeLabel?: string;
       customQuestion?: string;
       engineOverride?: SnippetEngine;
+      mtProviderOverride?: MtProvider;
       forceRefresh?: boolean;
     }) => {
       const reqId = ++snippetReqSeqRef.current;
@@ -281,6 +284,8 @@ export default function App() {
         params.kind === "region" || params.action !== "translate"
           ? "llm"
           : (params.engineOverride ?? config.preferences.snippet_engine ?? "mt");
+      const effMtProvider: MtProvider =
+        params.mtProviderOverride ?? config.preferences.mt_provider ?? "google";
 
       setSnipOpen(true);
       setSnipKind(params.kind);
@@ -290,6 +295,7 @@ export default function App() {
       setSnipImageUrl(params.imageDataUrl ?? "");
       setSnipImageSize(params.imageSizeLabel ?? "");
       setSnipEngine(effEngine);
+      setSnipMtProvider(effMtProvider);
       setSnipError(null);
       setSnipFromCache(false);
       setSnipMarkdown("");
@@ -318,6 +324,7 @@ export default function App() {
           image_data_url: params.imageDataUrl ?? "",
           custom_question: params.customQuestion ?? "",
           engine_override: params.engineOverride ?? null,
+          mt_provider_override: effEngine === "mt" ? effMtProvider : null,
           force_refresh: Boolean(params.forceRefresh),
         });
         if (reqId !== activeSnippetReqIdRef.current) return;
@@ -344,7 +351,7 @@ export default function App() {
         }
       }
     },
-    [docHash, config.preferences.snippet_engine],
+    [docHash, config.preferences.snippet_engine, config.preferences.mt_provider],
   );
 
   const handleTextSnippetAction = useCallback(
@@ -496,10 +503,12 @@ export default function App() {
     async (pageIdx: number, curMode: TranslationMode, forceRefresh = false) => {
       if (!docHash || !pdfRef.current) return;
 
-      const profile =
-        config.profiles.find((p) => p.id === config.active_profile_id) ??
-        config.profiles[0];
-      const profileId = profile?.id ?? "";
+      const isMtPage = config.active_profile_id.startsWith("__mt__");
+      const profile = isMtPage
+        ? undefined
+        : (config.profiles.find((p) => p.id === config.active_profile_id) ??
+          config.profiles[0]);
+      const profileId = isMtPage ? config.active_profile_id : (profile?.id ?? "");
       const targetDocHash = docHash;
 
       const reqId = ++requestSeqRef.current;
@@ -572,7 +581,7 @@ export default function App() {
           source_text: sourceText,
           image_data_url: imageDataUrl,
           force_refresh: forceRefresh,
-          profile_id: profile?.id ?? null,
+          profile_id: profileId || null,
         });
 
         // Always mark page as cached in grid for matching document even if user scrolled away
@@ -1080,8 +1089,13 @@ export default function App() {
         markdown={snipMarkdown}
         modelName={snipModelName}
         engine={snipEngine}
+        mtProvider={snipMtProvider}
         mtProviderLabel={
-          config.preferences.mt_provider === "mymemory" ? "MyMemory MT" : "Google Translate"
+          snipMtProvider === "bing"
+            ? "Bing Translator"
+            : snipMtProvider === "mymemory"
+              ? "MyMemory MT"
+              : "Google Translate"
         }
         fromCache={snipFromCache}
         isLoading={snipLoading}
@@ -1096,7 +1110,7 @@ export default function App() {
           setSnipOpen(false);
         }}
         onCancel={handleCancelSnippet}
-        onSwitchAction={(nextAction, engineOverride) =>
+        onSwitchAction={(nextAction, engineOverride, mtProviderOverride) =>
           runSnippet({
             kind: snipKind,
             action: nextAction,
@@ -1106,6 +1120,7 @@ export default function App() {
             imageSizeLabel: snipImageSize,
             customQuestion: nextAction === "custom" ? snipCustomQ : "",
             engineOverride,
+            mtProviderOverride,
           })
         }
         onCustomQuestionChange={setSnipCustomQ}
@@ -1129,6 +1144,10 @@ export default function App() {
             imageSizeLabel: snipImageSize,
             customQuestion: snipAction === "custom" ? snipCustomQ : "",
             engineOverride: snipKind === "text" && snipAction === "translate" ? snipEngine : undefined,
+            mtProviderOverride:
+              snipKind === "text" && snipAction === "translate" && snipEngine === "mt"
+                ? snipMtProvider
+                : undefined,
             forceRefresh: true,
           })
         }

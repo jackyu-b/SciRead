@@ -169,21 +169,51 @@ function PdfPageCanvas({
           const q = searchQuery.trim();
           const re = q ? new RegExp(`(${escapeRegExp(q)})`, "gi") : null;
 
+          let prevEndX = -Infinity;
+          let prevMidY = -Infinity;
+          let prevStr = "";
+          let prevSpan: HTMLSpanElement | null = null;
           for (const item of textContent.items) {
             if (!("str" in item) || !item.str || !item.transform) continue;
             const tx = pdfjsLib.Util.transform(cssVp.transform, item.transform);
             const fontHeight = Math.hypot(tx[2], tx[3]);
             const angle = Math.atan2(tx[1], tx[0]);
+            const curLeft = tx[4];
+            const curTop = tx[5] - fontHeight;
+            const curMidY = curTop + fontHeight * 0.5;
+            const targetW = item.width && item.width > 0 ? item.width * scale : 0;
+
+            // Append a space inside the previous span when two PDF.js runs have a horizontal
+            // or line-wrap gap so selection/copy never merges "in" + "structural" -> "instructural".
+            if (prevSpan && prevEndX > -Infinity) {
+              const sameLine = Math.abs(curMidY - prevMidY) <= Math.max(3, fontHeight * 0.45);
+              if (
+                sameLine &&
+                curLeft - prevEndX > Math.max(1.2, fontHeight * 0.14) &&
+                !prevStr.endsWith(" ") &&
+                !item.str.startsWith(" ")
+              ) {
+                prevSpan.appendChild(document.createTextNode(" "));
+              } else if (
+                !sameLine &&
+                curMidY - prevMidY > Math.max(4, fontHeight * 0.55) &&
+                !prevStr.endsWith("\n") &&
+                !prevStr.endsWith(" ") &&
+                !prevStr.endsWith("-")
+              ) {
+                prevSpan.appendChild(document.createTextNode(" "));
+              }
+            }
+
             const span = document.createElement("span");
             span.style.fontSize = `${fontHeight}px`;
             span.style.fontFamily = item.fontName || "sans-serif";
-            span.style.left = `${tx[4]}px`;
-            span.style.top = `${tx[5] - fontHeight}px`;
+            span.style.left = `${curLeft}px`;
+            span.style.top = `${curTop}px`;
             if (Math.abs(angle) > 0.001) {
               span.style.transform = `rotate(${angle}rad)`;
             }
-            if (item.width && item.width > 0) {
-              const targetW = item.width * scale;
+            if (targetW > 0) {
               span.style.width = `${targetW}px`;
               span.style.display = "inline-block";
             }
@@ -198,6 +228,10 @@ function PdfPageCanvas({
               span.textContent = item.str;
             }
             tl.appendChild(span);
+            prevSpan = span;
+            prevEndX = targetW > 0 ? curLeft + targetW : curLeft + item.str.length * fontHeight * 0.5;
+            prevMidY = curMidY;
+            prevStr = item.str;
           }
         }
       } catch (err) {
@@ -878,7 +912,7 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
   const readActiveSelection = useCallback(() => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed) return null;
-    const text = sel.toString().replace(/\s+\n/g, "\n").trim();
+    const text = sel.toString().replace(/[ \t]{2,}/g, " ").replace(/\s+\n/g, "\n").trim();
     if (!text) return null;
     const container = scrollRef.current;
     if (!container) return null;

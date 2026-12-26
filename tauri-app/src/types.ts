@@ -3,7 +3,7 @@ export type ThemeMode = "light" | "sepia" | "dark";
 export type FitMode = "fit_width" | "fit_page" | "custom";
 export type ReadingMode = "continuous" | "single";
 export type SnippetEngine = "mt" | "llm";
-export type MtProvider = "google" | "mymemory";
+export type MtProvider = "google" | "bing" | "mymemory";
 export type SnippetKind = "text" | "region";
 export type SnippetAction =
   | "translate"

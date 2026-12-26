@@ -447,11 +447,18 @@ export function HeaderBar({
             color: "var(--text-primary)",
           }}
         >
-          {profiles.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.supports_vision ? `👁 ${p.name}` : p.name}
-            </option>
-          ))}
+          <optgroup label="LLM 大模型">
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.supports_vision ? `👁 ${p.name}` : p.name}
+              </option>
+            ))}
+          </optgroup>
+          <optgroup label="免费机器翻译（仅文本）">
+            <option value="__mt__:google">🌐 Google 翻译</option>
+            <option value="__mt__:bing">🌐 Bing 翻译</option>
+            <option value="__mt__:mymemory">🌐 MyMemory 翻译</option>
+          </optgroup>
         </select>
 
         {isTranslating ? (

@@ -143,6 +143,8 @@ body,
   overflow: hidden;
   opacity: 1;
   line-height: 1;
+  font-size: 0;
+  color: transparent;
   text-size-adjust: none;
   forced-color-adjust: none;
   transform-origin: 0 0;
