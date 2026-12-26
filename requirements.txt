@@ -1,0 +1,5 @@
+PySide6>=6.6.0
+pymupdf>=1.24.0
+openai>=1.40.0
+Markdown>=3.5.0
+PyYAML>=6.0.0

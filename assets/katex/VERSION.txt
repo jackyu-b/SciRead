@@ -1,0 +1,1 @@
+KaTeX 0.19.2 (MIT) — https://katex.org

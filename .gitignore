@@ -1,0 +1,68 @@
+# =====================================================================
+# Secrets & local API configurations (NEVER commit API keys)
+# =====================================================================
+config.yaml
+config.yml
+config.json
+config.local.yaml
+config.local.yml
+config.local.json
+!config.example.yaml
+.env
+.env.*
+!.env.example
+secrets.*
+*.key
+*.pem
+
+# =====================================================================
+# SciRead runtime data, translation cache & reading state
+# =====================================================================
+data/
+portable.flag
+state.json
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+
+# =====================================================================
+# Python bytecode, caches, virtualenvs & tests
+# =====================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# =====================================================================
+# PyInstaller & distribution artifacts
+# =====================================================================
+build/
+dist/
+*.zip
+*.tar.gz
+*.exe
+*.manifest
+
+# =====================================================================
+# Editors & OS files
+# =====================================================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

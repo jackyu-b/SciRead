@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sciread"
+version = "0.1.0"
+description = "科研文献双栏 AI 翻译阅读器 — Scientific Literature Dual-Pane AI Translation Reader"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.6.0",
+    "pymupdf>=1.24.0",
+    "openai>=1.40.0",
+    "Markdown>=3.5.0",
+    "PyYAML>=6.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-qt>=4.4.0",
+    "pyinstaller>=6.10.0",
+]
+
+[project.gui-scripts]
+sciread = "sciread.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-v"

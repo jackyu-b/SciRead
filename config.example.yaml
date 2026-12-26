@@ -1,0 +1,82 @@
+# SciRead 双栏 AI 文献阅读器 — API 配置示例
+# 复制为 config.yaml（放在程序目录或用户配置目录）后填入真实 API Key。
+# 支持任何 OpenAI Chat Completions 兼容接口。
+
+active_profile_id: deepseek-chat
+
+profiles:
+  - id: deepseek-chat
+    name: "DeepSeek V3 (文本)"
+    base_url: "https://api.deepseek.com/v1"
+    api_key: "YOUR_API_KEY_HERE"
+    model: "deepseek-chat"
+    supports_vision: false
+    temperature: 0.1
+    max_tokens: 4096
+    timeout: 90
+    max_retries: 2
+    stream: true
+    # 可选扩展请求体，例如关闭部分推理模型的深度思考：
+    # extra_body:
+    #   enable_thinking: false
+    extra_body: {}
+
+  - id: openai-gpt4o-mini
+    name: "GPT-4o mini (文本/视觉)"
+    base_url: "https://api.openai.com/v1"
+    api_key: "YOUR_API_KEY_HERE"
+    model: "gpt-4o-mini"
+    supports_vision: true
+    temperature: 0.1
+    max_tokens: 4096
+    timeout: 90
+    max_retries: 2
+    stream: true
+    image_dpi: 150
+    image_max_dim: 1600
+    image_format: "jpeg"
+    image_quality: 88
+    extra_body: {}
+
+  - id: qwen-vl-plus
+    name: "Qwen-VL (视觉/公式)"
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    api_key: "YOUR_API_KEY_HERE"
+    model: "qwen-vl-plus"
+    supports_vision: true
+    temperature: 0.1
+    max_tokens: 4096
+    timeout: 120
+    max_retries: 2
+    stream: true
+    image_dpi: 160
+    image_max_dim: 1800
+    image_format: "jpeg"
+    image_quality: 90
+    extra_body:
+      enable_thinking: false
+
+  - id: local-ollama
+    name: "本地 Ollama"
+    base_url: "http://127.0.0.1:11434/v1"
+    api_key: "ollama"
+    model: "qwen2.5:7b"
+    supports_vision: false
+    temperature: 0.1
+    max_tokens: 4096
+    timeout: 180
+    max_retries: 1
+    stream: true
+    extra_body: {}
+
+preferences:
+  auto_translate: false
+  auto_translate_delay_ms: 350
+  default_mode: "text"        # "text" 或 "vision"
+  theme: "light"              # "light" 或 "dark"
+  translation_font_size: 15
+  zoom_factor: 1.25
+  fit_mode: "fit_width"       # "custom", "fit_width", "fit_page"
+  strip_thinking_tags: true
+  custom_system_prompt: ""    # 留空则使用内置理工科专业翻译提示词
+  cache_enabled: true
