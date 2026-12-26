@@ -1,7 +1,7 @@
 {
   "name": "sciread-tauri",
   "private": true,
-  "version": "2.0.2",
+  "version": "2.0.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test:extractor": "node --experimental-strip-types tests/extractor.test.mjs",
-    "test:page-tracker": "node --experimental-strip-types tests/pageTracker.test.mjs"
+    "test:page-tracker": "node --experimental-strip-types tests/pageTracker.test.mjs",
+    "test:layout": "node --experimental-strip-types tests/layoutFusion.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",

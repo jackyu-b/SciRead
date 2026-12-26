@@ -1,6 +1,6 @@
 [package]
 name = "sciread"
-version = "2.0.2"
+version = "2.0.3"
 description = "科研文献双栏 AI 翻译阅读器 — Scientific Literature Dual-Pane AI Translation Reader"
 authors = ["SciRead"]
 edition = "2021"

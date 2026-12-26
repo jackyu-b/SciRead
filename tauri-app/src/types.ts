@@ -49,6 +49,7 @@ export interface Preferences {
   snippet_profile_id: string;
   vision_snippet_profile_id: string;
   crop_dpi: number;
+  layout_enabled: boolean;
 }
 
 export interface AppConfig {
@@ -94,6 +95,35 @@ export interface CacheStats {
   completion_tokens: number;
   size_bytes: number;
   snippet_entries?: number;
+  layout_entries?: number;
+}
+
+export interface PageLayoutCacheEntry {
+  doc_hash: string;
+  page_index: number;
+  detector_key: string;
+  boxes_json: string;
+  structured_text: string;
+  width: number;
+  height: number;
+  infer_ms: number;
+}
+
+export interface LayoutComponentStatus {
+  installed: boolean;
+  detector_key: string;
+  total_bytes: number;
+  expected_bytes: number;
+  dir: string;
+  missing_files: string[];
+}
+
+export interface LayoutDownloadProgress {
+  file: string;
+  file_received: number;
+  file_total: number;
+  overall_received: number;
+  overall_total: number;
 }
 
 export interface SnippetResponse {

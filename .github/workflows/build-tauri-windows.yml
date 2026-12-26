@@ -44,6 +44,7 @@ jobs:
         run: |
           npm run test:extractor
           npm run test:page-tracker
+          npm run test:layout
 
       - name: Run Rust unit tests
         working-directory: tauri-app/src-tauri

@@ -29,6 +29,19 @@ pub struct CacheEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageLayoutCacheEntry {
+    pub doc_hash: String,
+    pub page_index: usize,
+    pub detector_key: String,
+    pub boxes_json: String,
+    pub structured_text: String,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub infer_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheStats {
     pub entries: u64,
     pub docs: u64,
@@ -37,6 +50,8 @@ pub struct CacheStats {
     pub size_bytes: u64,
     #[serde(default)]
     pub snippet_entries: u64,
+    #[serde(default)]
+    pub layout_entries: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +129,18 @@ impl TranslationCache {
             );
             CREATE INDEX IF NOT EXISTS idx_snippets_doc
             ON snippets (doc_hash);
+            CREATE TABLE IF NOT EXISTS page_layouts (
+                doc_hash TEXT NOT NULL,
+                page_index INTEGER NOT NULL,
+                detector_key TEXT NOT NULL,
+                boxes_json TEXT NOT NULL,
+                structured_text TEXT NOT NULL,
+                width REAL NOT NULL DEFAULT 0,
+                height REAL NOT NULL DEFAULT 0,
+                infer_ms INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (doc_hash, page_index, detector_key)
+            );
             "#,
         )
         .map_err(|e| format!("初始化缓存表失败: {e}"))?;
@@ -368,6 +395,85 @@ impl TranslationCache {
         Ok(())
     }
 
+    pub fn get_page_layout(
+        &self,
+        doc_hash: &str,
+        page_index: usize,
+        detector_key: &str,
+    ) -> Option<PageLayoutCacheEntry> {
+        if doc_hash.is_empty() {
+            return None;
+        }
+        let conn = self.conn.lock();
+        conn.query_row(
+            r#"
+            SELECT doc_hash, page_index, detector_key, boxes_json, structured_text,
+                   width, height, infer_ms
+            FROM page_layouts
+            WHERE doc_hash=?1 AND page_index=?2 AND detector_key=?3
+            "#,
+            params![doc_hash, page_index as i64, detector_key],
+            |row| {
+                Ok(PageLayoutCacheEntry {
+                    doc_hash: row.get(0)?,
+                    page_index: row.get::<_, i64>(1)? as usize,
+                    detector_key: row.get(2)?,
+                    boxes_json: row.get(3)?,
+                    structured_text: row.get(4)?,
+                    width: row.get(5)?,
+                    height: row.get(6)?,
+                    infer_ms: row.get::<_, i64>(7)? as u64,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn put_page_layout(&self, entry: &PageLayoutCacheEntry) -> Result<(), String> {
+        if entry.doc_hash.is_empty() {
+            return Ok(());
+        }
+        let now = now_epoch_f64();
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"
+            INSERT INTO page_layouts (
+                doc_hash, page_index, detector_key, boxes_json, structured_text,
+                width, height, infer_ms, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(doc_hash, page_index, detector_key)
+            DO UPDATE SET
+                boxes_json=excluded.boxes_json,
+                structured_text=excluded.structured_text,
+                width=excluded.width,
+                height=excluded.height,
+                infer_ms=excluded.infer_ms,
+                created_at=excluded.created_at
+            "#,
+            params![
+                entry.doc_hash,
+                entry.page_index as i64,
+                entry.detector_key,
+                entry.boxes_json,
+                entry.structured_text,
+                entry.width,
+                entry.height,
+                entry.infer_ms as i64,
+                now,
+            ],
+        )
+        .map_err(|e| format!("写入版面缓存失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn clear_layouts(&self) -> Result<usize, String> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM page_layouts", [])
+            .map_err(|e| format!("清空版面缓存失败: {e}"))
+    }
+
     pub fn clear_snippets(&self) -> Result<usize, String> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM snippets", [])
@@ -380,6 +486,7 @@ impl TranslationCache {
             .execute("DELETE FROM translations WHERE doc_hash=?1", params![doc_hash])
             .map_err(|e| format!("清除文档缓存失败: {e}"))?;
         let _ = conn.execute("DELETE FROM snippets WHERE doc_hash=?1", params![doc_hash]);
+        let _ = conn.execute("DELETE FROM page_layouts WHERE doc_hash=?1", params![doc_hash]);
         Ok(n)
     }
 
@@ -389,6 +496,7 @@ impl TranslationCache {
             .execute("DELETE FROM translations", [])
             .map_err(|e| format!("清空缓存失败: {e}"))?;
         let _ = conn.execute("DELETE FROM snippets", []);
+        let _ = conn.execute("DELETE FROM page_layouts", []);
         Ok(n)
     }
 
@@ -420,6 +528,11 @@ impl TranslationCache {
                 Ok(row.get::<_, i64>(0)? as u64)
             })
             .unwrap_or(0);
+        let layout_entries = conn
+            .query_row("SELECT COUNT(*) FROM page_layouts", [], |row| {
+                Ok(row.get::<_, i64>(0)? as u64)
+            })
+            .unwrap_or(0);
         let size_bytes = fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
         CacheStats {
             entries,
@@ -428,6 +541,7 @@ impl TranslationCache {
             completion_tokens,
             size_bytes,
             snippet_entries,
+            layout_entries,
         }
     }
 }

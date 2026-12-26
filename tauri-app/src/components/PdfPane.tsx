@@ -23,6 +23,7 @@ import {
   extractFromSpans,
   pdfjsItemsToSpans,
   renderPdfPageToDataUrl,
+  type RawPdfSpan,
 } from "../lib/pdfExtractor";
 import { formatPageLabel, pickDominantPage, type PageRectMetric } from "../lib/pageTracker";
 import { fileNameFromPath } from "../lib/utils";
@@ -32,6 +33,19 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 export interface PdfPaneHandle {
   scrollToPage: (pageIndex: number) => void;
   extractPageText: (pageIndex: number) => Promise<string>;
+  getPageRawSpans: (
+    pageIndex: number,
+  ) => Promise<{ spans: RawPdfSpan[]; pageW: number; pageH: number }>;
+  renderPageRgbaForLayout: (
+    pageIndex: number,
+    targetDim?: number,
+  ) => Promise<{
+    rgba: Uint8ClampedArray;
+    imgW: number;
+    imgH: number;
+    pageW: number;
+    pageH: number;
+  }>;
   renderPageForVision: (
     pageIndex: number,
     opts: { dpi: number; maxDim: number; format: "jpeg" | "png"; quality: number },
@@ -791,6 +805,54 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
     [markVisibleAround, pageSizes.length, clearProgrammaticTimers],
   );
 
+  const getPageRawSpans = useCallback(
+    async (pageIndex: number) => {
+      if (!pdfDoc) return { spans: [] as RawPdfSpan[], pageW: 0, pageH: 0 };
+      const page = await pdfDoc.getPage(pageIndex + 1);
+      const vp = page.getViewport({ scale: 1.0 });
+      const tc = await page.getTextContent();
+      const spans = pdfjsItemsToSpans(
+        tc.items as Array<{
+          str?: string;
+          transform?: number[];
+          width?: number;
+          height?: number;
+          hasEOL?: boolean;
+        }>,
+        vp.height,
+      );
+      return { spans, pageW: vp.width, pageH: vp.height };
+    },
+    [pdfDoc],
+  );
+
+  const renderPageRgbaForLayout = useCallback(
+    async (pageIndex: number, targetDim = 480) => {
+      if (!pdfDoc) throw new Error("尚未打开 PDF 文档");
+      const page = await pdfDoc.getPage(pageIndex + 1);
+      const baseVp = page.getViewport({ scale: 1.0 });
+      const scale = targetDim / Math.max(baseVp.width, baseVp.height, 1);
+      const vp = page.getViewport({ scale });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(vp.width));
+      canvas.height = Math.max(1, Math.round(vp.height));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("无法创建版面分析画布");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      return {
+        rgba: new Uint8ClampedArray(imgData.data.buffer),
+        imgW: canvas.width,
+        imgH: canvas.height,
+        pageW: baseVp.width,
+        pageH: baseVp.height,
+      };
+    },
+    [pdfDoc],
+  );
+
   const extractPageText = useCallback(
     async (pageIndex: number) => {
       if (!pdfDoc) return "";
@@ -881,11 +943,21 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
     () => ({
       scrollToPage,
       extractPageText,
+      getPageRawSpans,
+      renderPageRgbaForLayout,
       renderPageForVision,
       cropRegionForVision,
       searchDocument,
     }),
-    [scrollToPage, extractPageText, renderPageForVision, cropRegionForVision, searchDocument],
+    [
+      scrollToPage,
+      extractPageText,
+      getPageRawSpans,
+      renderPageRgbaForLayout,
+      renderPageForVision,
+      cropRegionForVision,
+      searchDocument,
+    ],
   );
 
   // Dismiss menus on cropMode change or outside click

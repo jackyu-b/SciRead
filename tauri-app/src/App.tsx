@@ -19,6 +19,14 @@ import type {
 } from "./types";
 import { api } from "./lib/ipc";
 import { formatPageLabel } from "./lib/pageTracker";
+import {
+  buildSegmentsForMt,
+  buildStructuredTextForLlm,
+  fuseLayoutWithSpans,
+  PP_DOCLAYOUT_S_KEY,
+  type FusedRegion,
+} from "./lib/layoutFusion";
+import { ppDocLayoutSDetector } from "./lib/layoutRuntime";
 import { HeaderBar } from "./components/HeaderBar";
 import { Sidebar } from "./components/Sidebar";
 import { PdfPane, type PdfPaneHandle } from "./components/PdfPane";
@@ -65,6 +73,7 @@ const DEFAULT_CONFIG: AppConfig = {
     snippet_profile_id: "",
     vision_snippet_profile_id: "",
     crop_dpi: 280,
+    layout_enabled: true,
   },
 };
 
@@ -559,6 +568,7 @@ export default function App() {
         let imageDataUrl = "";
 
         if (curMode === "vision") {
+          // STRICT: Vision LLM mode NEVER loads/calls layout analysis model or attaches extracted text!
           const img = await pdfRef.current.renderPageForVision(pageIdx, {
             dpi: profile?.image_dpi ?? 150,
             maxDim: profile?.image_max_dim ?? 1600,
@@ -567,7 +577,139 @@ export default function App() {
           });
           imageDataUrl = img.dataUrl;
         } else {
-          sourceText = await pdfRef.current.extractPageText(pageIdx);
+          // Text extraction mode (shared by BOTH traditional MT and Text LLM)
+          let fusedRegions: FusedRegion[] | null = null;
+          if (config.preferences.layout_enabled !== false) {
+            try {
+              const cachedLayout = await api.getPageLayout(
+                targetDocHash,
+                pageIdx,
+                PP_DOCLAYOUT_S_KEY,
+              );
+              const rawSpanData = await pdfRef.current.getPageRawSpans(pageIdx);
+              if (cachedLayout && cachedLayout.boxes_json) {
+                const boxes = JSON.parse(cachedLayout.boxes_json);
+                fusedRegions = fuseLayoutWithSpans(boxes, rawSpanData.spans, rawSpanData.pageW);
+              } else {
+                const compStatus = await api.getLayoutComponentStatus();
+                if (compStatus.installed && isStillCurrent()) {
+                  const frame = await pdfRef.current.renderPageRgbaForLayout(pageIdx, 480);
+                  const { boxes, inferMs } = await ppDocLayoutSDetector.detect(
+                    frame.rgba,
+                    frame.imgW,
+                    frame.imgH,
+                    frame.pageW,
+                    frame.pageH,
+                  );
+                  fusedRegions = fuseLayoutWithSpans(boxes, rawSpanData.spans, rawSpanData.pageW);
+                  const structured = buildStructuredTextForLlm(fusedRegions);
+                  api
+                    .putPageLayout({
+                      doc_hash: targetDocHash,
+                      page_index: pageIdx,
+                      detector_key: PP_DOCLAYOUT_S_KEY,
+                      boxes_json: JSON.stringify(boxes),
+                      structured_text: structured,
+                      width: frame.pageW,
+                      height: frame.pageH,
+                      infer_ms: inferMs,
+                    })
+                    .catch(() => {});
+                }
+              }
+            } catch (layoutErr) {
+              console.warn("Layout analysis fallback to heuristic:", layoutErr);
+              fusedRegions = null;
+            }
+          }
+
+          if (fusedRegions && fusedRegions.length > 0 && isMtPage) {
+            // MT + Layout enhanced path: preserve standalone formula regions as crisp 260 DPI PDF crops!
+            const mtProvider: MtProvider = (config.active_profile_id.startsWith("__mt__:")
+              ? config.active_profile_id.slice("__mt__:".length)
+              : config.preferences.mt_provider) as MtProvider;
+            const segments = buildSegmentsForMt(fusedRegions);
+            const textPayload = segments
+              .filter((s): s is Extract<typeof s, { text: string }> => s.kind !== "formula")
+              .map((s) => s.text);
+            const previewText = buildStructuredTextForLlm(fusedRegions);
+            if (isStillCurrent()) setExtractedPreview(previewText);
+
+            const [translatedTexts, usedModel, elapsed] = await api.translateMtTexts(
+              mtProvider,
+              textPayload,
+            );
+            if (!isStillCurrent()) return;
+
+            const spanInfo = await pdfRef.current.getPageRawSpans(pageIdx);
+            const pw = Math.max(1, spanInfo.pageW);
+            const ph = Math.max(1, spanInfo.pageH);
+            const outBlocks: string[] = [];
+            let ti = 0;
+            for (const seg of segments) {
+              if (seg.kind === "formula") {
+                try {
+                  const pad = 4;
+                  const crop = await pdfRef.current.cropRegionForVision(
+                    {
+                      pageIndex: pageIdx,
+                      u0: Math.max(0, (seg.bbox[0] - pad) / pw),
+                      v0: Math.max(0, (seg.bbox[1] - pad) / ph),
+                      u1: Math.min(1, (seg.bbox[2] + pad) / pw),
+                      v1: Math.min(1, (seg.bbox[3] + pad) / ph),
+                    },
+                    { dpi: 260, format: "png", maxDim: 1400 },
+                  );
+                  outBlocks.push(`![formula](${crop.dataUrl})`);
+                } catch {
+                  if (seg.fallbackText) outBlocks.push(`\`${seg.fallbackText}\``);
+                }
+              } else {
+                const tr = (translatedTexts[ti++] ?? seg.text).trim();
+                if (!tr) continue;
+                if (seg.kind === "heading") {
+                  outBlocks.push(`${seg.level === 1 ? "#" : "##"} ${tr}`);
+                } else {
+                  outBlocks.push(tr);
+                }
+              }
+            }
+            const assembled = outBlocks.join("\n\n");
+            if (assembled.trim()) {
+              await api.saveMtPageCache({
+                docHash: targetDocHash,
+                pageIndex: pageIdx,
+                provider: mtProvider,
+                modelName: usedModel || mtProvider,
+                markdownText: assembled,
+                sourceChars: previewText.length,
+                elapsedMs: elapsed,
+              });
+              if (targetDocHash === activeDocHashRef.current) {
+                setCachedPages((prev) => {
+                  if (prev.has(pageIdx)) return prev;
+                  const next = new Set(prev);
+                  next.add(pageIdx);
+                  return next;
+                });
+              }
+              if (!isStillCurrent()) return;
+              setMarkdown(assembled);
+              setModelName(usedModel || mtProvider);
+              setElapsedMs(elapsed);
+              setPromptTokens(0);
+              setCompletionTokens(0);
+              setFromCache(false);
+              setOfflineFallback(false);
+              return;
+            }
+          }
+
+          if (fusedRegions && fusedRegions.length > 0) {
+            sourceText = buildStructuredTextForLlm(fusedRegions);
+          } else {
+            sourceText = await pdfRef.current.extractPageText(pageIdx);
+          }
           if (isStillCurrent()) setExtractedPreview(sourceText);
         }
 

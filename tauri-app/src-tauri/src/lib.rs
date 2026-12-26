@@ -1,10 +1,11 @@
 mod cache;
 mod config;
+mod layout;
 mod paths;
 mod prompts;
 mod translator;
 
-use cache::{CacheEntry, CacheStats, SnippetCacheEntry, TranslationCache};
+use cache::{CacheEntry, CacheStats, PageLayoutCacheEntry, SnippetCacheEntry, TranslationCache};
 use config::{load_config, load_state, save_config, save_state, ApiProfile, AppConfig, ReaderState};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -305,6 +306,101 @@ fn clear_all_cache(state: State<'_, AppState>) -> Result<usize, String> {
 #[tauri::command]
 fn clear_snippets_cache(state: State<'_, AppState>) -> Result<usize, String> {
     state.cache.clear_snippets()
+}
+
+#[tauri::command]
+fn clear_layout_cache(state: State<'_, AppState>) -> Result<usize, String> {
+    state.cache.clear_layouts()
+}
+
+#[tauri::command]
+fn get_page_layout(
+    doc_hash: String,
+    page_index: usize,
+    detector_key: String,
+    state: State<'_, AppState>,
+) -> Option<PageLayoutCacheEntry> {
+    state.cache.get_page_layout(&doc_hash, page_index, &detector_key)
+}
+
+#[tauri::command]
+fn put_page_layout(entry: PageLayoutCacheEntry, state: State<'_, AppState>) -> Result<(), String> {
+    state.cache.put_page_layout(&entry)
+}
+
+#[tauri::command]
+fn get_layout_component_status() -> layout::LayoutComponentStatus {
+    layout::get_status()
+}
+
+#[tauri::command]
+async fn download_layout_components(app: AppHandle) -> Result<layout::LayoutComponentStatus, String> {
+    layout::download_components(&app).await
+}
+
+#[tauri::command]
+fn remove_layout_components() -> Result<(), String> {
+    layout::remove_components()
+}
+
+#[tauri::command]
+fn read_layout_asset(name: String) -> Result<Response, String> {
+    let bytes = layout::read_asset(&name)?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+async fn translate_mt_texts_cmd(
+    provider: String,
+    texts: Vec<String>,
+) -> Result<(Vec<String>, String, u64), translator::TranslationError> {
+    let started = std::time::Instant::now();
+    let mut out = Vec::with_capacity(texts.len());
+    let mut used_model = String::new();
+    for t in texts {
+        if t.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let res = translator::translate_mt(&provider, &t).await?;
+        if used_model.is_empty() {
+            used_model = res.model_name;
+        }
+        out.push(res.markdown_text);
+    }
+    Ok((out, used_model, started.elapsed().as_millis() as u64))
+}
+
+#[tauri::command]
+fn save_mt_page_cache(
+    doc_hash: String,
+    page_index: usize,
+    provider: String,
+    model_name: String,
+    markdown_text: String,
+    source_chars: usize,
+    elapsed_ms: u64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let cfg = state.config.lock().clone();
+    if !cfg.preferences.cache_enabled || doc_hash.is_empty() {
+        return Ok(());
+    }
+    state.cache.put(&CacheEntry {
+        doc_hash,
+        page_index,
+        mode: "text".to_string(),
+        model_key: format!("mt:{provider}"),
+        prompt_hash: "mt-text".to_string(),
+        model_name,
+        markdown_text,
+        source_chars,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        elapsed_ms,
+        created_at: 0.0,
+        updated_at: 0.0,
+    })
 }
 
 fn pick_snippet_llm_profile<'a>(cfg: &'a AppConfig, is_region: bool) -> Option<&'a ApiProfile> {
@@ -726,6 +822,15 @@ pub fn run() {
             clear_document_cache,
             clear_all_cache,
             clear_snippets_cache,
+            clear_layout_cache,
+            get_page_layout,
+            put_page_layout,
+            get_layout_component_status,
+            download_layout_components,
+            remove_layout_components,
+            read_layout_asset,
+            translate_mt_texts_cmd,
+            save_mt_page_cache,
             cancel_translation,
             translate_page_cmd,
             translate_snippet_cmd,

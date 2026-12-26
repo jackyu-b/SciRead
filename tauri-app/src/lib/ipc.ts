@@ -5,6 +5,9 @@ import type {
   AppConfig,
   AppPathsInfo,
   CacheStats,
+  LayoutComponentStatus,
+  LayoutDownloadProgress,
+  PageLayoutCacheEntry,
   PdfMetaInfo,
   ReaderState,
   MtProvider,
@@ -47,6 +50,42 @@ export const api = {
     invoke<number>("clear_document_cache", { docHash }),
   clearAllCache: () => invoke<number>("clear_all_cache"),
   clearSnippetsCache: () => invoke<number>("clear_snippets_cache"),
+  clearLayoutCache: () => invoke<number>("clear_layout_cache"),
+  getPageLayout: (docHash: string, pageIndex: number, detectorKey: string) =>
+    invoke<PageLayoutCacheEntry | null>("get_page_layout", {
+      docHash,
+      pageIndex,
+      detectorKey,
+    }),
+  putPageLayout: (entry: PageLayoutCacheEntry) =>
+    invoke<void>("put_page_layout", { entry }),
+  getLayoutComponentStatus: () =>
+    invoke<LayoutComponentStatus>("get_layout_component_status"),
+  downloadLayoutComponents: () =>
+    invoke<LayoutComponentStatus>("download_layout_components"),
+  removeLayoutComponents: () => invoke<void>("remove_layout_components"),
+  readLayoutAsset: (name: string) =>
+    invoke<ArrayBuffer>("read_layout_asset", { name }),
+  translateMtTexts: (provider: MtProvider, texts: string[]) =>
+    invoke<[string[], string, number]>("translate_mt_texts_cmd", {
+      provider,
+      texts,
+    }),
+  saveMtPageCache: (params: {
+    docHash: string;
+    pageIndex: number;
+    provider: MtProvider;
+    modelName: string;
+    markdownText: string;
+    sourceChars: number;
+    elapsedMs: number;
+  }) => invoke<void>("save_mt_page_cache", params),
+  onLayoutDownloadProgress: (
+    cb: (payload: LayoutDownloadProgress) => void,
+  ): Promise<UnlistenFn> =>
+    listen<LayoutDownloadProgress>("layout-download-progress", (ev) =>
+      cb(ev.payload),
+    ),
   cancelTranslation: (requestId: number) =>
     invoke<void>("cancel_translation", { requestId }),
   translateSnippet: (req: {

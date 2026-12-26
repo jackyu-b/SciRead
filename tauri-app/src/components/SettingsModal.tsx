@@ -20,12 +20,15 @@ import type {
   AppConfig,
   AppPathsInfo,
   CacheStats,
+  LayoutComponentStatus,
+  LayoutDownloadProgress,
   MtProvider,
   ReadingMode,
   SnippetEngine,
   ThemeMode,
 } from "../types";
 import { api } from "../lib/ipc";
+import { disposeLayoutWorker } from "../lib/layoutRuntime";
 import { formatBytes, formatTokens } from "../lib/utils";
 
 interface SettingsModalProps {
@@ -56,6 +59,10 @@ export function SettingsModal({
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [pathsInfo, setPathsInfo] = useState<AppPathsInfo | null>(null);
   const [cacheNotice, setCacheNotice] = useState("");
+  const [layoutStatus, setLayoutStatus] = useState<LayoutComponentStatus | null>(null);
+  const [layoutDownloading, setLayoutDownloading] = useState(false);
+  const [layoutProgress, setLayoutProgress] = useState<LayoutDownloadProgress | null>(null);
+  const [layoutError, setLayoutError] = useState("");
 
   useEffect(() => {
     if (!open) return;
@@ -70,7 +77,24 @@ export function SettingsModal({
     setCacheNotice("");
     api.getCacheStats().then(setCacheStats).catch(() => {});
     api.getPathsInfo().then(setPathsInfo).catch(() => {});
+    api.getLayoutComponentStatus().then(setLayoutStatus).catch(() => {});
+    setLayoutError("");
+    setLayoutProgress(null);
   }, [open, config]);
+
+  useEffect(() => {
+    if (!open) return;
+    let unlisten: (() => void) | undefined;
+    api
+      .onLayoutDownloadProgress((p) => setLayoutProgress(p))
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -1049,6 +1073,121 @@ export function SettingsModal({
                   主机器翻译引擎限流 (429) 或不可达时，将自动按备用顺序在 Google / Bing / MyMemory 间切换；整页「文本提取」模式也可直接在顶部模型下拉框中选择「机器翻译（免费/文本）」。
                 </p>
               </div>
+
+              {/* Optional ONNX Layout Analysis (Text mode ONLY!) */}
+              <div
+                className="space-y-3 rounded-xl border p-4"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+                    增强版面分析（PP-DocLayout-S，仅文本提取模式）
+                  </div>
+                  <span
+                    className="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor: layoutStatus?.installed
+                        ? "var(--success-soft)"
+                        : "var(--bg-subtle)",
+                      color: layoutStatus?.installed
+                        ? "var(--success)"
+                        : "var(--text-secondary)",
+                    }}
+                  >
+                    {layoutStatus?.installed
+                      ? `已安装 · ${formatBytes(layoutStatus.total_bytes)}`
+                      : `未安装 · 可选 ${formatBytes(layoutStatus?.expected_bytes ?? 17_657_379)}`}
+                  </span>
+                </div>
+                <label className="flex cursor-pointer items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={draft.preferences.layout_enabled !== false}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        preferences: {
+                          ...prev.preferences,
+                          layout_enabled: e.target.checked,
+                        },
+                      }))
+                    }
+                    className="accent-[var(--accent)]"
+                  />
+                  启用 ONNX 版面增强（仅作用于传统机翻与文本 LLM；视觉 LLM 模式绝不调用）
+                </label>
+                <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+                  按需下载 Apache-2.0 的 PP-DocLayout-S 模型（4.69 MB）与 ONNX Runtime Web WASM 运行时（12.1 MB），在 Web Worker 中离线推理；自动过滤图表/页眉页脚噪声，传统机翻时保留独立公式高清原图。
+                </p>
+                {layoutDownloading && layoutProgress && (
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                      <span>正在下载 {layoutProgress.file}</span>
+                      <span className="tabular-nums">
+                        {formatBytes(layoutProgress.overall_received)} /{" "}
+                        {formatBytes(layoutProgress.overall_total)}
+                      </span>
+                    </div>
+                    <div
+                      className="h-1.5 w-full overflow-hidden rounded-full"
+                      style={{ backgroundColor: "var(--bg-subtle)" }}
+                    >
+                      <div
+                        className="h-full transition-all"
+                        style={{
+                          width: `${Math.min(100, Math.round((layoutProgress.overall_received / Math.max(1, layoutProgress.overall_total)) * 100))}%`,
+                          backgroundColor: "var(--accent)",
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+                {layoutError && (
+                  <div className="text-[11px]" style={{ color: "var(--danger)" }}>
+                    {layoutError}
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  {!layoutStatus?.installed ? (
+                    <button
+                      disabled={layoutDownloading}
+                      onClick={async () => {
+                        setLayoutDownloading(true);
+                        setLayoutError("");
+                        try {
+                          const st = await api.downloadLayoutComponents();
+                          setLayoutStatus(st);
+                        } catch (e) {
+                          setLayoutError(String(e));
+                        } finally {
+                          setLayoutDownloading(false);
+                        }
+                      }}
+                      className="flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium disabled:opacity-50"
+                      style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                    >
+                      {layoutDownloading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      {layoutDownloading ? "下载中..." : "一键下载增强组件"}
+                    </button>
+                  ) : (
+                    <button
+                      onClick={async () => {
+                        disposeLayoutWorker();
+                        await api.removeLayoutComponents();
+                        setLayoutStatus(await api.getLayoutComponentStatus());
+                      }}
+                      className="flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium"
+                      style={inputStyle}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      删除已下载组件
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
           )}
 
@@ -1139,6 +1278,18 @@ export function SettingsModal({
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   清空局部缓存
+                </button>
+                <button
+                  onClick={async () => {
+                    const removed = await api.clearLayoutCache();
+                    setCacheNotice(`已清空 ${removed} 条版面分析缓存`);
+                    setCacheStats(await api.getCacheStats());
+                  }}
+                  className="flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium"
+                  style={inputStyle}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  清空版面缓存 ({cacheStats?.layout_entries ?? 0})
                 </button>
                 <button
                   onClick={handleClearAllCache}

@@ -66,6 +66,7 @@ fn default_reading_mode() -> String { "continuous".to_string() }
 fn default_snippet_engine() -> String { "mt".to_string() }
 fn default_mt_provider() -> String { "google".to_string() }
 fn default_crop_dpi() -> u32 { 280 }
+fn default_layout_enabled() -> bool { true }
 fn default_splitter() -> Vec<i32> { vec![640, 640] }
 
 impl ApiProfile {
@@ -134,6 +135,8 @@ pub struct Preferences {
     pub vision_snippet_profile_id: String,
     #[serde(default = "default_crop_dpi")]
     pub crop_dpi: u32,
+    #[serde(default = "default_layout_enabled")]
+    pub layout_enabled: bool,
 }
 
 impl Default for Preferences {
@@ -155,6 +158,7 @@ impl Default for Preferences {
             snippet_profile_id: String::new(),
             vision_snippet_profile_id: String::new(),
             crop_dpi: 280,
+            layout_enabled: true,
         }
     }
 }
