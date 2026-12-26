@@ -4,7 +4,7 @@ mod paths;
 mod prompts;
 mod translator;
 
-use cache::{CacheEntry, CacheStats, TranslationCache};
+use cache::{CacheEntry, CacheStats, SnippetCacheEntry, TranslationCache};
 use config::{load_config, load_state, save_config, save_state, ApiProfile, AppConfig, ReaderState};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -245,9 +245,197 @@ fn clear_document_cache(doc_hash: String, state: State<'_, AppState>) -> Result<
     state.cache.delete_document(&doc_hash)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct SnippetRequest {
+    request_id: u64,
+    kind: String, // "text" or "region"
+    action: String, // "translate", "explain_term", "explain_formula", "extract_latex", "explain_figure", "custom"
+    doc_hash: String,
+    page_index: usize,
+    source_text: String,
+    image_data_url: String,
+    custom_question: String,
+    engine_override: Option<String>, // "mt" or "llm" (text translate only)
+    force_refresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SnippetResponse {
+    request_id: u64,
+    markdown_text: String,
+    model_name: String,
+    engine: String, // "mt" or "llm"
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    elapsed_ms: u64,
+    from_cache: bool,
+}
+
 #[tauri::command]
 fn clear_all_cache(state: State<'_, AppState>) -> Result<usize, String> {
     state.cache.clear_all()
+}
+
+#[tauri::command]
+fn clear_snippets_cache(state: State<'_, AppState>) -> Result<usize, String> {
+    state.cache.clear_snippets()
+}
+
+fn pick_snippet_llm_profile<'a>(cfg: &'a AppConfig, is_region: bool) -> Option<&'a ApiProfile> {
+    if is_region {
+        let pref_id = cfg.preferences.vision_snippet_profile_id.trim();
+        if !pref_id.is_empty() {
+            if let Some(p) = cfg.get_profile(pref_id) {
+                return Some(p);
+            }
+        }
+        if let Some(active) = cfg.get_active_profile() {
+            if active.supports_vision {
+                return Some(active);
+            }
+        }
+        return cfg
+            .profiles
+            .iter()
+            .find(|p| p.supports_vision)
+            .or_else(|| cfg.get_active_profile());
+    }
+    let pref_id = cfg.preferences.snippet_profile_id.trim();
+    if !pref_id.is_empty() {
+        if let Some(p) = cfg.get_profile(pref_id) {
+            return Some(p);
+        }
+    }
+    cfg.get_active_profile()
+}
+
+#[tauri::command]
+async fn translate_snippet_cmd(
+    req: SnippetRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SnippetResponse, translator::TranslationError> {
+    let cfg = state.config.lock().clone();
+    let is_region = req.kind == "region";
+
+    // Decide engine: term explanation & region crop always use LLM; text translate honors setting/override
+    let use_mt = !is_region
+        && req.action == "translate"
+        && req
+            .engine_override
+            .as_deref()
+            .unwrap_or(&cfg.preferences.snippet_engine)
+            == "mt";
+
+    let content_for_hash = if is_region {
+        req.image_data_url.as_str()
+    } else {
+        req.source_text.as_str()
+    };
+
+    let (engine_tag, engine_key) = if use_mt {
+        (
+            "mt".to_string(),
+            format!("mt:{}", cfg.preferences.mt_provider),
+        )
+    } else {
+        let prof = pick_snippet_llm_profile(&cfg, is_region).ok_or_else(|| {
+            translator::TranslationError {
+                message: "尚未配置任何模型接口，请先前往「设置 → 模型与 API」添加。".to_string(),
+                kind: "config".to_string(),
+                retryable: false,
+            }
+        })?;
+        ("llm".to_string(), format!("llm:{}", prof.model_cache_key()))
+    };
+
+    let cache_key = prompts::build_snippet_cache_key(
+        &req.kind,
+        &req.action,
+        &engine_key,
+        &req.custom_question,
+        content_for_hash,
+    );
+
+    if cfg.preferences.cache_enabled && !req.force_refresh {
+        if let Some(hit) = state.cache.get_snippet(&cache_key) {
+            return Ok(SnippetResponse {
+                request_id: req.request_id,
+                markdown_text: hit.markdown_text,
+                model_name: hit.model_name,
+                engine: engine_tag,
+                prompt_tokens: hit.prompt_tokens,
+                completion_tokens: hit.completion_tokens,
+                elapsed_ms: hit.elapsed_ms,
+                from_cache: true,
+            });
+        }
+    }
+
+    let result = if use_mt {
+        translator::translate_mt(&cfg.preferences.mt_provider, &req.source_text).await?
+    } else {
+        let prof = pick_snippet_llm_profile(&cfg, is_region)
+            .cloned()
+            .ok_or_else(|| translator::TranslationError {
+                message: "尚未配置任何模型接口。".to_string(),
+                kind: "config".to_string(),
+                retryable: false,
+            })?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.cancels.lock().insert(req.request_id, cancel.clone());
+        let app_clone = app.clone();
+        let req_id = req.request_id;
+        let res = translator::translate_snippet_llm(
+            &prof,
+            &req.kind,
+            &req.action,
+            &req.source_text,
+            &req.image_data_url,
+            &req.custom_question,
+            cfg.preferences.strip_thinking_tags,
+            cancel,
+            move |partial| {
+                let _ = app_clone.emit(
+                    "snippet-chunk",
+                    TranslateChunkEvent {
+                        request_id: req_id,
+                        partial_markdown: partial,
+                    },
+                );
+            },
+        )
+        .await;
+        state.cancels.lock().remove(&req.request_id);
+        res?
+    };
+
+    if cfg.preferences.cache_enabled {
+        let _ = state.cache.put_snippet(&SnippetCacheEntry {
+            cache_key,
+            kind: req.kind,
+            action: req.action,
+            doc_hash: req.doc_hash,
+            page_index: req.page_index,
+            engine_key,
+            model_name: result.model_name.clone(),
+            markdown_text: result.markdown_text.clone(),
+            prompt_tokens: result.prompt_tokens,
+            completion_tokens: result.completion_tokens,
+            elapsed_ms: result.elapsed_ms,
+        });
+    }
+
+    Ok(SnippetResponse {
+        request_id: req.request_id,
+        markdown_text: result.markdown_text,
+        model_name: result.model_name,
+        engine: engine_tag,
+        prompt_tokens: result.prompt_tokens,
+        completion_tokens: result.completion_tokens,
+        elapsed_ms: result.elapsed_ms,
+        from_cache: false,
+    })
 }
 
 #[tauri::command]
@@ -437,8 +625,10 @@ pub fn run() {
             get_cache_stats,
             clear_document_cache,
             clear_all_cache,
+            clear_snippets_cache,
             cancel_translation,
             translate_page_cmd,
+            translate_snippet_cmd,
             test_connection_cmd,
             open_path_in_explorer,
         ])

@@ -39,9 +39,11 @@ jobs:
         working-directory: tauri-app
         run: npm ci
 
-      - name: Run PDF.js extractor tests
+      - name: Run PDF.js extractor & page tracker tests
         working-directory: tauri-app
-        run: npm run test:extractor
+        run: |
+          npm run test:extractor
+          npm run test:page-tracker
 
       - name: Run Rust unit tests
         working-directory: tauri-app/src-tauri

@@ -496,6 +496,223 @@ where
     ))
 }
 
+pub async fn translate_mt(
+    provider: &str,
+    text: &str,
+) -> Result<TranslationResult, TranslationError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(TranslationError::new("未选中可翻译的文本。", "config", false));
+    }
+    let client = build_client(20)?;
+    let started = Instant::now();
+
+    if provider == "mymemory" {
+        let query_text: String = trimmed.chars().take(500).collect();
+        let resp = client
+            .get("https://api.mymemory.translated.net/get")
+            .query(&[("q", query_text.as_str()), ("langpair", "en|zh-CN")])
+            .send()
+            .await
+            .map_err(|e| {
+                TranslationError::new(
+                    format!("MyMemory 机器翻译连接失败：{e}（可在设置中切换为 Google 或 LLM）"),
+                    "network",
+                    true,
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(TranslationError::new(
+                format!("MyMemory 接口返回异常 ({})", resp.status().as_u16()),
+                "api",
+                true,
+            ));
+        }
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| TranslationError::new(format!("解析 MyMemory 响应失败：{e}"), "api", false))?;
+        let translated = json
+            .pointer("/responseData/translatedText")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if translated.is_empty() {
+            return Err(TranslationError::new("MyMemory 未返回译文，请重试或切换 LLM。", "api", false));
+        }
+        return Ok(TranslationResult {
+            markdown_text: translated.to_string(),
+            model_name: "MyMemory MT".to_string(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            mode: "mt".to_string(),
+        });
+    }
+
+    // Default: Google Translate lightweight endpoint (free, zero key required)
+    let resp = client
+        .get("https://translate.googleapis.com/translate_a/single")
+        .query(&[
+            ("client", "gtx"),
+            ("sl", "auto"),
+            ("tl", "zh-CN"),
+            ("dt", "t"),
+            ("q", trimmed),
+        ])
+        .header("User-Agent", "Mozilla/5.0")
+        .send()
+        .await
+        .map_err(|e| {
+            TranslationError::new(
+                format!("Google 机器翻译连接失败：{e}（若网络受限，请在设置中切换为 LLM 翻译或 MyMemory）"),
+                "network",
+                true,
+            )
+        })?;
+    if !resp.status().is_success() {
+        return Err(TranslationError::new(
+            format!("Google 翻译返回异常状态 ({})", resp.status().as_u16()),
+            "api",
+            true,
+        ));
+    }
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| TranslationError::new(format!("解析 Google 翻译响应失败：{e}"), "api", false))?;
+    let mut out = String::new();
+    if let Some(sentences) = json.get(0).and_then(|v| v.as_array()) {
+        for seg in sentences {
+            if let Some(s) = seg.get(0).and_then(|v| v.as_str()) {
+                out.push_str(s);
+            }
+        }
+    }
+    let final_text = out.trim();
+    if final_text.is_empty() {
+        return Err(TranslationError::new("机器翻译未返回内容，请重试或切换 LLM。", "api", false));
+    }
+    Ok(TranslationResult {
+        markdown_text: final_text.to_string(),
+        model_name: "Google Translate".to_string(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        mode: "mt".to_string(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_snippet_llm<F>(
+    profile: &ApiProfile,
+    kind: &str,
+    action: &str,
+    source_text: &str,
+    image_data_url: &str,
+    custom_question: &str,
+    strip_thinking_tags: bool,
+    cancel: Arc<AtomicBool>,
+    mut on_chunk: F,
+) -> Result<TranslationResult, TranslationError>
+where
+    F: FnMut(String),
+{
+    if profile.base_url.trim().is_empty() || profile.model.trim().is_empty() {
+        return Err(TranslationError::new(
+            "模型配置不完整，请先在设置中填写 Base URL 与 Model ID。",
+            "config",
+            false,
+        ));
+    }
+    if profile.api_key.trim().is_empty() {
+        return Err(TranslationError::new(
+            "尚未填写 API Key，请先在「设置 → 模型与 API」配置密钥。",
+            "config",
+            false,
+        ));
+    }
+    let is_region = kind == "region";
+    if is_region && !profile.supports_vision {
+        return Err(TranslationError::new(
+            format!(
+                "当前选用的视觉模型「{}」未勾选「支持视觉输入」，请在「设置 → 划词与截图」选择支持视觉的模型。",
+                profile.name
+            ),
+            "vision_unsupported",
+            false,
+        ));
+    }
+    if is_region && image_data_url.trim().is_empty() {
+        return Err(TranslationError::new("未能截取局部高清图像。", "unknown", false));
+    }
+    if !is_region && source_text.trim().is_empty() {
+        return Err(TranslationError::new("未选中有效文本。", "config", false));
+    }
+
+    let (sys_prompt, user_prefix) = crate::prompts::build_snippet_prompts(kind, action, custom_question);
+    let messages = if is_region {
+        json!([
+            { "role": "system", "content": sys_prompt },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": user_prefix },
+                    { "type": "image_url", "image_url": { "url": image_data_url } }
+                ]
+            }
+        ])
+    } else {
+        json!([
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": format!("{user_prefix}\n\n{source_text}") }
+        ])
+    };
+
+    let client = build_client(profile.timeout)?;
+    let url = endpoint_url(&profile.base_url);
+    let started = Instant::now();
+    let mode_tag = if is_region { "vision" } else { "text" };
+
+    let res = if profile.stream {
+        do_stream_request(
+            &client,
+            &url,
+            profile,
+            mode_tag,
+            &messages,
+            strip_thinking_tags,
+            &cancel,
+            &mut on_chunk,
+        )
+        .await
+    } else {
+        do_non_stream_request(
+            &client,
+            &url,
+            profile,
+            mode_tag,
+            &messages,
+            strip_thinking_tags,
+            &cancel,
+        )
+        .await
+    };
+
+    let (final_text, prompt_tokens, completion_tokens) = res?;
+    if final_text.is_empty() {
+        return Err(TranslationError::new("模型返回了空内容，请重试。", "api", false));
+    }
+    Ok(TranslationResult {
+        markdown_text: final_text,
+        model_name: profile.model.clone(),
+        prompt_tokens,
+        completion_tokens,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        mode: format!("{kind}:{action}"),
+    })
+}
+
 pub async fn test_profile_connection(profile: &ApiProfile) -> (bool, String) {
     if profile.base_url.trim().is_empty() || profile.model.trim().is_empty() {
         return (false, "请先填写 Base URL 和 Model ID。".to_string());

@@ -1,6 +1,17 @@
 export type TranslationMode = "text" | "vision";
 export type ThemeMode = "light" | "sepia" | "dark";
 export type FitMode = "fit_width" | "fit_page" | "custom";
+export type ReadingMode = "continuous" | "single";
+export type SnippetEngine = "mt" | "llm";
+export type MtProvider = "google" | "mymemory";
+export type SnippetKind = "text" | "region";
+export type SnippetAction =
+  | "translate"
+  | "explain_term"
+  | "explain_formula"
+  | "extract_latex"
+  | "explain_figure"
+  | "custom";
 
 export interface ApiProfile {
   id: string;
@@ -29,9 +40,15 @@ export interface Preferences {
   translation_font_size: number;
   zoom_factor: number;
   fit_mode: FitMode;
+  reading_mode: ReadingMode;
   strip_thinking_tags: boolean;
   custom_system_prompt: string;
   cache_enabled: boolean;
+  snippet_engine: SnippetEngine;
+  mt_provider: MtProvider;
+  snippet_profile_id: string;
+  vision_snippet_profile_id: string;
+  crop_dpi: number;
 }
 
 export interface AppConfig {
@@ -76,6 +93,26 @@ export interface CacheStats {
   prompt_tokens: number;
   completion_tokens: number;
   size_bytes: number;
+  snippet_entries?: number;
+}
+
+export interface SnippetResponse {
+  request_id: number;
+  markdown_text: string;
+  model_name: string;
+  engine: SnippetEngine;
+  prompt_tokens: number;
+  completion_tokens: number;
+  elapsed_ms: number;
+  from_cache: boolean;
+}
+
+export interface NormalizedCropRect {
+  pageIndex: number;
+  u0: number;
+  v0: number;
+  u1: number;
+  v1: number;
 }
 
 export interface TranslateResponse {

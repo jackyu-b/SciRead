@@ -35,6 +35,26 @@ pub struct CacheStats {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub snippet_entries: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnippetCacheEntry {
+    pub cache_key: String,
+    pub kind: String,
+    pub action: String,
+    pub doc_hash: String,
+    pub page_index: usize,
+    pub engine_key: String,
+    pub model_name: String,
+    pub markdown_text: String,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 pub struct TranslationCache {
@@ -77,6 +97,23 @@ impl TranslationCache {
             );
             CREATE INDEX IF NOT EXISTS idx_translations_doc_page
             ON translations (doc_hash, page_index);
+            CREATE TABLE IF NOT EXISTS snippets (
+                cache_key TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                action TEXT NOT NULL,
+                doc_hash TEXT NOT NULL DEFAULT '',
+                page_index INTEGER NOT NULL DEFAULT 0,
+                engine_key TEXT NOT NULL,
+                model_name TEXT NOT NULL DEFAULT '',
+                markdown_text TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                elapsed_ms INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_snippets_doc
+            ON snippets (doc_hash);
             "#,
         )
         .map_err(|e| format!("初始化缓存表失败: {e}"))?;
@@ -256,16 +293,103 @@ impl TranslationCache {
         Ok(())
     }
 
+    pub fn get_snippet(&self, cache_key: &str) -> Option<SnippetCacheEntry> {
+        if cache_key.is_empty() {
+            return None;
+        }
+        let conn = self.conn.lock();
+        conn.query_row(
+            r#"
+            SELECT cache_key, kind, action, doc_hash, page_index, engine_key,
+                   model_name, markdown_text, prompt_tokens, completion_tokens, elapsed_ms
+            FROM snippets WHERE cache_key=?1
+            "#,
+            params![cache_key],
+            |row| {
+                Ok(SnippetCacheEntry {
+                    cache_key: row.get(0)?,
+                    kind: row.get(1)?,
+                    action: row.get(2)?,
+                    doc_hash: row.get(3)?,
+                    page_index: row.get::<_, i64>(4)? as usize,
+                    engine_key: row.get(5)?,
+                    model_name: row.get(6)?,
+                    markdown_text: row.get(7)?,
+                    prompt_tokens: row.get::<_, i64>(8)? as u64,
+                    completion_tokens: row.get::<_, i64>(9)? as u64,
+                    elapsed_ms: row.get::<_, i64>(10)? as u64,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn put_snippet(&self, entry: &SnippetCacheEntry) -> Result<(), String> {
+        if entry.cache_key.is_empty() || entry.markdown_text.trim().is_empty() {
+            return Ok(());
+        }
+        let now = now_epoch_f64();
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"
+            INSERT INTO snippets (
+                cache_key, kind, action, doc_hash, page_index, engine_key,
+                model_name, markdown_text, prompt_tokens, completion_tokens, elapsed_ms,
+                created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(cache_key)
+            DO UPDATE SET
+                model_name=excluded.model_name,
+                markdown_text=excluded.markdown_text,
+                prompt_tokens=excluded.prompt_tokens,
+                completion_tokens=excluded.completion_tokens,
+                elapsed_ms=excluded.elapsed_ms,
+                updated_at=excluded.updated_at
+            "#,
+            params![
+                entry.cache_key,
+                entry.kind,
+                entry.action,
+                entry.doc_hash,
+                entry.page_index as i64,
+                entry.engine_key,
+                entry.model_name,
+                entry.markdown_text,
+                entry.prompt_tokens as i64,
+                entry.completion_tokens as i64,
+                entry.elapsed_ms as i64,
+                now,
+                now,
+            ],
+        )
+        .map_err(|e| format!("写入局部缓存失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn clear_snippets(&self) -> Result<usize, String> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM snippets", [])
+            .map_err(|e| format!("清空局部缓存失败: {e}"))
+    }
+
     pub fn delete_document(&self, doc_hash: &str) -> Result<usize, String> {
         let conn = self.conn.lock();
-        conn.execute("DELETE FROM translations WHERE doc_hash=?1", params![doc_hash])
-            .map_err(|e| format!("清除文档缓存失败: {e}"))
+        let n = conn
+            .execute("DELETE FROM translations WHERE doc_hash=?1", params![doc_hash])
+            .map_err(|e| format!("清除文档缓存失败: {e}"))?;
+        let _ = conn.execute("DELETE FROM snippets WHERE doc_hash=?1", params![doc_hash]);
+        Ok(n)
     }
 
     pub fn clear_all(&self) -> Result<usize, String> {
         let conn = self.conn.lock();
-        conn.execute("DELETE FROM translations", [])
-            .map_err(|e| format!("清空缓存失败: {e}"))
+        let n = conn
+            .execute("DELETE FROM translations", [])
+            .map_err(|e| format!("清空缓存失败: {e}"))?;
+        let _ = conn.execute("DELETE FROM snippets", []);
+        Ok(n)
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -291,6 +415,11 @@ impl TranslationCache {
                 },
             )
             .unwrap_or((0, 0, 0, 0));
+        let snippet_entries = conn
+            .query_row("SELECT COUNT(*) FROM snippets", [], |row| {
+                Ok(row.get::<_, i64>(0)? as u64)
+            })
+            .unwrap_or(0);
         let size_bytes = fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
         CacheStats {
             entries,
@@ -298,6 +427,7 @@ impl TranslationCache {
             prompt_tokens,
             completion_tokens,
             size_bytes,
+            snippet_entries,
         }
     }
 }

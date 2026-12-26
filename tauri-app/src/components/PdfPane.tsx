@@ -9,13 +9,22 @@ import {
 import * as pdfjsLib from "pdfjs-dist";
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-import { FileUp, FolderOpen, History } from "lucide-react";
-import type { FitMode, SearchHit, TocItem } from "../types";
+import { Copy, Crop, FileUp, FolderOpen, History, Languages, Sparkles } from "lucide-react";
+import type {
+  FitMode,
+  NormalizedCropRect,
+  ReadingMode,
+  SearchHit,
+  SnippetAction,
+  TocItem,
+} from "../types";
 import {
+  cropPdfRegionToDataUrl,
   extractFromSpans,
   pdfjsItemsToSpans,
   renderPdfPageToDataUrl,
 } from "../lib/pdfExtractor";
+import { formatPageLabel, pickDominantPage, type PageRectMetric } from "../lib/pageTracker";
 import { fileNameFromPath } from "../lib/utils";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -27,6 +36,10 @@ export interface PdfPaneHandle {
     pageIndex: number,
     opts: { dpi: number; maxDim: number; format: "jpeg" | "png"; quality: number },
   ) => Promise<{ dataUrl: string; width: number; height: number }>;
+  cropRegionForVision: (
+    rect: NormalizedCropRect,
+    opts: { dpi: number; maxDim?: number; format?: "jpeg" | "png"; quality?: number },
+  ) => Promise<{ dataUrl: string; width: number; height: number }>;
   searchDocument: (query: string) => Promise<SearchHit[]>;
 }
 
@@ -36,23 +49,36 @@ interface PdfPaneProps {
   currentPage: number;
   zoom: number;
   fitMode: FitMode;
+  readingMode: ReadingMode;
+  cropMode: boolean;
   searchQuery: string;
   recentFiles: string[];
-  onDocumentLoaded: (info: { pageCount: number; toc: TocItem[]; computedZoom: number }) => void;
+  onDocumentLoaded: (info: {
+    pageCount: number;
+    toc: TocItem[];
+    pageLabels: string[] | null;
+    computedZoom: number;
+  }) => void;
   onVisiblePageChange: (pageIndex: number) => void;
+  onEffectiveScaleChange: (scale: number) => void;
   onZoomChange: (zoom: number, fitMode: FitMode) => void;
   onOpenPdf: () => void;
   onOpenRecent: (path: string) => void;
+  onTextSnippetAction: (text: string, pageIndex: number, action: SnippetAction) => void;
+  onRegionCropped: (rect: NormalizedCropRect) => void;
+  onRequestCropMode: () => void;
 }
 
 interface PdfPageCanvasProps {
   pdfDoc: PDFDocumentProxy;
   pageIndex: number;
+  printedLabel: string | null;
   scale: number;
   baseWidth: number;
   baseHeight: number;
   searchQuery: string;
   shouldRender: boolean;
+  onPageSizeKnown?: (pageIndex: number, w: number, h: number) => void;
 }
 
 function escapeRegExp(s: string): string {
@@ -62,11 +88,13 @@ function escapeRegExp(s: string): string {
 function PdfPageCanvas({
   pdfDoc,
   pageIndex,
+  printedLabel,
   scale,
   baseWidth,
   baseHeight,
   searchQuery,
   shouldRender,
+  onPageSizeKnown,
 }: PdfPageCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textLayerRef = useRef<HTMLDivElement>(null);
@@ -85,6 +113,14 @@ function PdfPageCanvas({
       try {
         const page: PDFPageProxy = await pdfDoc.getPage(pageIndex + 1);
         if (cancelled) return;
+
+        const unitVp = page.getViewport({ scale: 1.0 });
+        if (
+          onPageSizeKnown &&
+          (Math.abs(unitVp.width - baseWidth) > 1 || Math.abs(unitVp.height - baseHeight) > 1)
+        ) {
+          onPageSizeKnown(pageIndex, unitVp.width, unitVp.height);
+        }
 
         const canvas = canvasRef.current;
         if (!canvas) return;
@@ -194,10 +230,15 @@ function PdfPageCanvas({
       <canvas ref={canvasRef} className="block" />
       <div ref={textLayerRef} className="pdf-text-layer" />
       <div
-        className="pointer-events-none absolute bottom-1.5 right-2 rounded px-1.5 py-0.5 text-[10px] font-medium tabular-nums opacity-50"
-        style={{ backgroundColor: "rgba(0,0,0,0.06)", color: "#333" }}
+        className="pointer-events-none absolute bottom-1.5 right-2 rounded px-1.5 py-0.5 text-[10px] font-medium tabular-nums opacity-60"
+        style={{ backgroundColor: "rgba(0,0,0,0.07)", color: "#222" }}
+        title={
+          printedLabel
+            ? `PDF 物理页码 ${pageIndex + 1}（原书印刷页码：${printedLabel}）`
+            : `PDF 物理页码 ${pageIndex + 1}`
+        }
       >
-        {pageIndex + 1}
+        {printedLabel ? `${pageIndex + 1} · 书${printedLabel}` : pageIndex + 1}
       </div>
     </div>
   );
@@ -247,25 +288,115 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
     currentPage,
     zoom,
     fitMode,
+    readingMode,
+    cropMode,
     searchQuery,
     recentFiles,
     onDocumentLoaded,
     onVisiblePageChange,
+    onEffectiveScaleChange,
     onZoomChange,
     onOpenPdf,
     onOpenRecent,
+    onTextSnippetAction,
+    onRegionCropped,
+    onRequestCropMode,
   },
   ref,
 ) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const rootWrapRef = useRef<HTMLDivElement>(null);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [pageSizes, setPageSizes] = useState<Array<{ w: number; h: number }>>([]);
+  const [pageLabels, setPageLabels] = useState<string[] | null>(null);
   const [visibleSet, setVisibleSet] = useState<Set<number>>(new Set([0, 1]));
   const [effectiveScale, setEffectiveScale] = useState(zoom);
   const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Selection floating quick-action bar & right-click menu state
+  const [selBar, setSelBar] = useState<{
+    text: string;
+    pageIndex: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{
+    text: string;
+    pageIndex: number;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  // Region crop drag state (screen coordinates relative to viewport)
+  const [dragBox, setDragBox] = useState<{
+    pageEl: HTMLElement;
+    pageIndex: number;
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+  } | null>(null);
+
+  const currentPageRef = useRef(currentPage);
+  const readingModeRef = useRef(readingMode);
   const programmaticScrollRef = useRef(false);
+  const isAdjustingZoomRef = useRef(false);
+  const settleTimerRef = useRef<number | null>(null);
+  const maxProgrammaticTimerRef = useRef<number | null>(null);
+  const rafScrollRef = useRef<number | null>(null);
   const textCacheRef = useRef<Map<number, string>>(new Map());
   const rawTextCacheRef = useRef<Map<number, string>>(new Map());
+
+  useEffect(() => {
+    currentPageRef.current = currentPage;
+  }, [currentPage]);
+
+  useEffect(() => {
+    readingModeRef.current = readingMode;
+  }, [readingMode]);
+
+  const clearProgrammaticTimers = useCallback(() => {
+    if (settleTimerRef.current !== null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    if (maxProgrammaticTimerRef.current !== null) {
+      window.clearTimeout(maxProgrammaticTimerRef.current);
+      maxProgrammaticTimerRef.current = null;
+    }
+  }, []);
+
+  const reportEffectiveScale = useCallback(
+    (s: number) => {
+      setEffectiveScale(s);
+      onEffectiveScaleChange(s);
+    },
+    [onEffectiveScaleChange],
+  );
+
+  const handlePageSizeKnown = useCallback((idx: number, w: number, h: number) => {
+    setPageSizes((prev) => {
+      if (idx < 0 || idx >= prev.length) return prev;
+      if (Math.abs(prev[idx].w - w) <= 1 && Math.abs(prev[idx].h - h) <= 1) return prev;
+      const copy = prev.slice();
+      copy[idx] = { w, h };
+      return copy;
+    });
+  }, []);
+
+  const markVisibleAround = useCallback((pageIdx: number, total: number) => {
+    setVisibleSet((prev) => {
+      const target = [
+        Math.max(0, pageIdx - 1),
+        pageIdx,
+        Math.min(total - 1, pageIdx + 1),
+      ];
+      if (target.every((i) => prev.has(i))) return prev;
+      const next = new Set(prev);
+      for (const i of target) next.add(i);
+      return next;
+    });
+  }, []);
 
   // Load PDF document from ArrayBuffer
   useEffect(() => {
@@ -275,6 +406,7 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
         return null;
       });
       setPageSizes([]);
+      setPageLabels(null);
       setLoadError(null);
       textCacheRef.current.clear();
       rawTextCacheRef.current.clear();
@@ -282,7 +414,6 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
     }
 
     let cancelled = false;
-    let createdDoc: PDFDocumentProxy | null = null;
     setLoadError(null);
     textCacheRef.current.clear();
     rawTextCacheRef.current.clear();
@@ -296,7 +427,6 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
           doc.destroy();
           return;
         }
-        createdDoc = doc;
 
         const sizes: Array<{ w: number; h: number }> = [];
         const firstPage = await doc.getPage(1);
@@ -321,6 +451,16 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
           toc = [];
         }
 
+        let labels: string[] | null = null;
+        try {
+          const rawLabels = await doc.getPageLabels();
+          if (Array.isArray(rawLabels) && rawLabels.length > 0) {
+            labels = rawLabels.map((l) => (l ?? "").trim());
+          }
+        } catch {
+          labels = null;
+        }
+
         if (cancelled) {
           doc.destroy();
           return;
@@ -331,22 +471,35 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
           return doc;
         });
         setPageSizes(sizes);
-        setVisibleSet(new Set([0, 1, 2]));
+        setPageLabels(labels);
+        const initialIdx = Math.max(0, Math.min(doc.numPages - 1, currentPageRef.current));
+        setVisibleSet(
+          new Set([
+            Math.max(0, initialIdx - 1),
+            initialIdx,
+            Math.min(doc.numPages - 1, initialIdx + 1),
+          ]),
+        );
 
         // Compute fit scale
         const cw = scrollRef.current?.clientWidth || 640;
         const ch = scrollRef.current?.clientHeight || 800;
         let nextScale = zoom;
         if (fitMode === "fit_width") {
-          nextScale = Math.max(0.5, Math.min(3.0, (cw - 44) / firstVp.width));
+          nextScale = Math.max(0.45, Math.min(3.2, (cw - 44) / firstVp.width));
         } else if (fitMode === "fit_page") {
           nextScale = Math.max(
-            0.4,
-            Math.min(3.0, Math.min((cw - 44) / firstVp.width, (ch - 36) / firstVp.height)),
+            0.35,
+            Math.min(3.2, Math.min((cw - 44) / firstVp.width, (ch - 36) / firstVp.height)),
           );
         }
-        setEffectiveScale(nextScale);
-        onDocumentLoaded({ pageCount: doc.numPages, toc, computedZoom: nextScale });
+        reportEffectiveScale(nextScale);
+        onDocumentLoaded({
+          pageCount: doc.numPages,
+          toc,
+          pageLabels: labels,
+          computedZoom: nextScale,
+        });
       } catch (err) {
         if (!cancelled) {
           setLoadError(`无法解析 PDF 文件：${err instanceof Error ? err.message : String(err)}`);
@@ -357,26 +510,24 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
     load();
     return () => {
       cancelled = true;
-      if (createdDoc && !pdfDoc) {
-        // handled above
-      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pdfBytes]);
 
-  // Recompute fit scale on resize / fitMode / zoom change
+  // Recompute fit scale on resize / fitMode / zoom change (preserving anchored currentPage!)
   useEffect(() => {
     const container = scrollRef.current;
     if (!container || pageSizes.length === 0) return;
 
-    const recalc = () => {
-      const refSize = pageSizes[Math.min(currentPage, pageSizes.length - 1)] ?? pageSizes[0];
+    const recalc = (anchorScroll: boolean) => {
+      const anchoredIdx = Math.max(0, Math.min(pageSizes.length - 1, currentPageRef.current));
+      const refSize = pageSizes[anchoredIdx] ?? pageSizes[0];
       if (!refSize) return;
+      let nextScale = zoom;
       if (fitMode === "fit_width") {
-        const s = Math.max(0.45, Math.min(3.2, (container.clientWidth - 44) / refSize.w));
-        setEffectiveScale(s);
+        nextScale = Math.max(0.45, Math.min(3.2, (container.clientWidth - 44) / refSize.w));
       } else if (fitMode === "fit_page") {
-        const s = Math.max(
+        nextScale = Math.max(
           0.35,
           Math.min(
             3.2,
@@ -386,62 +537,174 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
             ),
           ),
         );
-        setEffectiveScale(s);
+      }
+
+      if (anchorScroll && readingModeRef.current === "continuous") {
+        isAdjustingZoomRef.current = true;
+        reportEffectiveScale(nextScale);
+        requestAnimationFrame(() => {
+          const el = container.querySelector<HTMLElement>(`[data-page-index="${anchoredIdx}"]`);
+          if (el) {
+            el.scrollIntoView({ behavior: "auto", block: "start" });
+          }
+          window.setTimeout(() => {
+            isAdjustingZoomRef.current = false;
+          }, 120);
+        });
       } else {
-        setEffectiveScale(zoom);
+        reportEffectiveScale(nextScale);
       }
     };
 
-    recalc();
-    const ro = new ResizeObserver(recalc);
+    recalc(true);
+    const ro = new ResizeObserver(() => recalc(true));
     ro.observe(container);
     return () => ro.disconnect();
-  }, [fitMode, zoom, pageSizes, currentPage]);
+  }, [fitMode, zoom, pageSizes.length, reportEffectiveScale]);
 
-  // Observe visible pages for lazy rendering & active page sync
+  // 1) Lazy-render observer (ONLY manages canvas mounting; NEVER changes active page!)
   useEffect(() => {
     const container = scrollRef.current;
-    if (!container || !pdfDoc || pageSizes.length === 0) return;
+    if (!container || !pdfDoc || pageSizes.length === 0 || readingMode !== "continuous") {
+      return;
+    }
 
     const io = new IntersectionObserver(
       (entries) => {
         setVisibleSet((prev) => {
+          let changed = false;
           const next = new Set(prev);
           for (const e of entries) {
+            if (!e.isIntersecting) continue;
             const idx = Number((e.target as HTMLElement).dataset.pageIndex);
-            if (!Number.isNaN(idx) && e.isIntersecting) {
-              next.add(Math.max(0, idx - 1));
-              next.add(idx);
-              next.add(Math.min(pageSizes.length - 1, idx + 1));
+            if (Number.isNaN(idx)) continue;
+            for (const cand of [
+              Math.max(0, idx - 1),
+              idx,
+              Math.min(pageSizes.length - 1, idx + 1),
+            ]) {
+              if (!next.has(cand)) {
+                next.add(cand);
+                changed = true;
+              }
             }
           }
-          return next;
+          return changed ? next : prev;
         });
-
-        if (programmaticScrollRef.current) return;
-        let bestIdx = -1;
-        let bestRatio = 0;
-        for (const e of entries) {
-          if (e.isIntersecting && e.intersectionRatio > bestRatio) {
-            bestRatio = e.intersectionRatio;
-            bestIdx = Number((e.target as HTMLElement).dataset.pageIndex);
-          }
-        }
-        if (bestIdx >= 0 && bestRatio >= 0.28) {
-          onVisiblePageChange(bestIdx);
-        }
       },
       {
         root: container,
-        rootMargin: "420px 0px",
-        threshold: [0.0, 0.25, 0.5, 0.75],
+        rootMargin: "480px 0px",
+        threshold: 0,
       },
     );
 
     const nodes = container.querySelectorAll("[data-page-index]");
     nodes.forEach((n) => io.observe(n));
     return () => io.disconnect();
-  }, [pdfDoc, pageSizes.length, effectiveScale, onVisiblePageChange]);
+  }, [pdfDoc, pageSizes.length, readingMode, effectiveScale]);
+
+  // 2) Dominant visible page tracker (true viewport overlap + hysteresis, continuous mode ONLY)
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container || !pdfDoc || pageSizes.length === 0 || readingMode !== "continuous") {
+      return;
+    }
+
+    const evaluateDominantPage = () => {
+      if (programmaticScrollRef.current) {
+        if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = window.setTimeout(() => {
+          programmaticScrollRef.current = false;
+          clearProgrammaticTimers();
+        }, 120);
+        return;
+      }
+      if (isAdjustingZoomRef.current) return;
+
+      const viewRect = container.getBoundingClientRect();
+      if (viewRect.height <= 0) return;
+
+      const nodes = container.querySelectorAll<HTMLElement>("[data-page-index]");
+      const rects: PageRectMetric[] = [];
+      for (const node of nodes) {
+        const idx = Number(node.dataset.pageIndex);
+        if (Number.isNaN(idx)) continue;
+        const r = node.getBoundingClientRect();
+        // Skip pages far outside the real viewport for fast 774+ page scrolling
+        if (r.bottom < viewRect.top - 50 || r.top > viewRect.bottom + 50) continue;
+        rects.push({ pageIndex: idx, top: r.top, bottom: r.bottom });
+      }
+
+      const nextPage = pickDominantPage(
+        viewRect.top,
+        viewRect.height,
+        rects,
+        currentPageRef.current,
+      );
+      if (nextPage !== currentPageRef.current) {
+        currentPageRef.current = nextPage;
+        markVisibleAround(nextPage, pageSizes.length);
+        onVisiblePageChange(nextPage);
+      }
+    };
+
+    const onScroll = () => {
+      if (rafScrollRef.current !== null) return;
+      rafScrollRef.current = requestAnimationFrame(() => {
+        rafScrollRef.current = null;
+        evaluateDominantPage();
+      });
+    };
+
+    container.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      container.removeEventListener("scroll", onScroll);
+      if (rafScrollRef.current !== null) {
+        cancelAnimationFrame(rafScrollRef.current);
+        rafScrollRef.current = null;
+      }
+    };
+  }, [
+    pdfDoc,
+    pageSizes.length,
+    readingMode,
+    effectiveScale,
+    onVisiblePageChange,
+    markVisibleAround,
+    clearProgrammaticTimers,
+  ]);
+
+  // Reset scroll to top cleanly when navigating pages in single-page mode
+  useEffect(() => {
+    if (readingMode === "single" && scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+      markVisibleAround(currentPage, Math.max(1, pageSizes.length));
+    }
+  }, [readingMode, currentPage, pageSizes.length, markVisibleAround]);
+
+  // When switching back to continuous mode, anchor cleanly to the current page
+  useEffect(() => {
+    if (readingMode !== "continuous" || !pdfDoc || !scrollRef.current) return;
+    const targetIdx = currentPageRef.current;
+    markVisibleAround(targetIdx, pageSizes.length);
+    programmaticScrollRef.current = true;
+    clearProgrammaticTimers();
+    const raf = requestAnimationFrame(() => {
+      const target = scrollRef.current?.querySelector<HTMLElement>(
+        `[data-page-index="${targetIdx}"]`,
+      );
+      if (target) {
+        target.scrollIntoView({ behavior: "auto", block: "start" });
+      }
+      settleTimerRef.current = window.setTimeout(() => {
+        programmaticScrollRef.current = false;
+        clearProgrammaticTimers();
+      }, 150);
+    });
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readingMode, pdfDoc]);
 
   // Ctrl + Wheel smooth zoom
   useEffect(() => {
@@ -459,25 +722,40 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
     return () => el.removeEventListener("wheel", onWheel);
   }, [pdfDoc, effectiveScale, onZoomChange]);
 
-  const scrollToPage = useCallback((pageIndex: number) => {
-    const container = scrollRef.current;
-    if (!container) return;
-    const target = container.querySelector<HTMLElement>(`[data-page-index="${pageIndex}"]`);
-    if (target) {
-      programmaticScrollRef.current = true;
-      setVisibleSet((prev) => {
-        const next = new Set(prev);
-        next.add(Math.max(0, pageIndex - 1));
-        next.add(pageIndex);
-        next.add(pageIndex + 1);
-        return next;
-      });
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
-      window.setTimeout(() => {
-        programmaticScrollRef.current = false;
-      }, 420);
-    }
-  }, []);
+  const scrollToPage = useCallback(
+    (pageIndex: number) => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const dist = Math.abs(pageIndex - currentPageRef.current);
+      currentPageRef.current = pageIndex;
+      markVisibleAround(pageIndex, Math.max(1, pageSizes.length));
+
+      if (readingModeRef.current === "single") {
+        container.scrollTop = 0;
+        return;
+      }
+
+      const target = container.querySelector<HTMLElement>(`[data-page-index="${pageIndex}"]`);
+      if (target) {
+        programmaticScrollRef.current = true;
+        clearProgrammaticTimers();
+        // Use instant jump for long jumps (>4 pages) so 774+ page textbooks snap cleanly
+        target.scrollIntoView({
+          behavior: dist > 4 ? "auto" : "smooth",
+          block: "start",
+        });
+        settleTimerRef.current = window.setTimeout(() => {
+          programmaticScrollRef.current = false;
+          clearProgrammaticTimers();
+        }, 160);
+        maxProgrammaticTimerRef.current = window.setTimeout(() => {
+          programmaticScrollRef.current = false;
+          clearProgrammaticTimers();
+        }, 700);
+      }
+    },
+    [markVisibleAround, pageSizes.length, clearProgrammaticTimers],
+  );
 
   const extractPageText = useCallback(
     async (pageIndex: number) => {
@@ -512,6 +790,18 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
       if (!pdfDoc) throw new Error("尚未打开 PDF 文档");
       const page = await pdfDoc.getPage(pageIndex + 1);
       return renderPdfPageToDataUrl(page, opts);
+    },
+    [pdfDoc],
+  );
+
+  const cropRegionForVision = useCallback(
+    async (
+      rect: NormalizedCropRect,
+      opts: { dpi: number; maxDim?: number; format?: "jpeg" | "png"; quality?: number },
+    ) => {
+      if (!pdfDoc) throw new Error("尚未打开 PDF 文档");
+      const page = await pdfDoc.getPage(rect.pageIndex + 1);
+      return cropPdfRegionToDataUrl(page, rect, opts);
     },
     [pdfDoc],
   );
@@ -558,10 +848,143 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
       scrollToPage,
       extractPageText,
       renderPageForVision,
+      cropRegionForVision,
       searchDocument,
     }),
-    [scrollToPage, extractPageText, renderPageForVision, searchDocument],
+    [scrollToPage, extractPageText, renderPageForVision, cropRegionForVision, searchDocument],
   );
+
+  // Dismiss menus on cropMode change or outside click
+  useEffect(() => {
+    if (cropMode) {
+      setSelBar(null);
+      setCtxMenu(null);
+      window.getSelection()?.removeAllRanges();
+    } else {
+      setDragBox(null);
+    }
+  }, [cropMode]);
+
+  useEffect(() => {
+    const closeMenus = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement)?.closest("[data-pdf-popover]")) {
+        setCtxMenu(null);
+      }
+    };
+    window.addEventListener("mousedown", closeMenus);
+    return () => window.removeEventListener("mousedown", closeMenus);
+  }, []);
+
+  const readActiveSelection = useCallback(() => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) return null;
+    const text = sel.toString().replace(/\s+\n/g, "\n").trim();
+    if (!text) return null;
+    const container = scrollRef.current;
+    if (!container) return null;
+    const anchor = sel.anchorNode;
+    if (!anchor || !container.contains(anchor)) return null;
+    const el = anchor instanceof HTMLElement ? anchor : anchor.parentElement;
+    const pageEl = el?.closest<HTMLElement>("[data-page-index]");
+    const pageIndex = pageEl ? Number(pageEl.dataset.pageIndex) : currentPageRef.current;
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return null;
+    return { text, pageIndex: Number.isNaN(pageIndex) ? currentPageRef.current : pageIndex, rect };
+  }, []);
+
+  const handleMouseUp = useCallback(() => {
+    if (cropMode) return;
+    window.setTimeout(() => {
+      const info = readActiveSelection();
+      if (!info) {
+        setSelBar(null);
+        return;
+      }
+      const x = Math.max(12, Math.min(window.innerWidth - 230, info.rect.left + info.rect.width * 0.5 - 105));
+      const y = info.rect.top > 96 ? info.rect.top - 42 : info.rect.bottom + 8;
+      setSelBar({ text: info.text, pageIndex: info.pageIndex, x, y });
+    }, 10);
+  }, [cropMode, readActiveSelection]);
+
+  const handleContextMenu = useCallback(
+    (e: React.MouseEvent) => {
+      if (cropMode || !pdfDoc) return;
+      e.preventDefault();
+      const info = readActiveSelection();
+      const pageEl = (e.target as HTMLElement)?.closest<HTMLElement>("[data-page-index]");
+      const pageIndex = info
+        ? info.pageIndex
+        : pageEl
+          ? Number(pageEl.dataset.pageIndex)
+          : currentPageRef.current;
+      const x = Math.min(window.innerWidth - 190, e.clientX);
+      const y = Math.min(window.innerHeight - 170, e.clientY);
+      setSelBar(null);
+      setCtxMenu({
+        text: info?.text ?? "",
+        pageIndex: Number.isNaN(pageIndex) ? currentPageRef.current : pageIndex,
+        x,
+        y,
+      });
+    },
+    [cropMode, pdfDoc, readActiveSelection],
+  );
+
+  // Interactive rectangle crop handlers (normalized against target [data-page-index])
+  const handleCropMouseDown = useCallback(
+    (e: React.MouseEvent) => {
+      if (!cropMode || e.button !== 0 || !pdfDoc) return;
+      const targetPage = (e.target as HTMLElement)?.closest<HTMLElement>("[data-page-index]");
+      if (!targetPage) return;
+      const pageIndex = Number(targetPage.dataset.pageIndex);
+      if (Number.isNaN(pageIndex)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setDragBox({
+        pageEl: targetPage,
+        pageIndex,
+        startX: e.clientX,
+        startY: e.clientY,
+        curX: e.clientX,
+        curY: e.clientY,
+      });
+    },
+    [cropMode, pdfDoc],
+  );
+
+  useEffect(() => {
+    if (!dragBox) return;
+    const onMove = (e: MouseEvent) => {
+      setDragBox((prev) => (prev ? { ...prev, curX: e.clientX, curY: e.clientY } : null));
+    };
+    const onUp = (e: MouseEvent) => {
+      const box = dragBox;
+      setDragBox(null);
+      const pr = box.pageEl.getBoundingClientRect();
+      if (pr.width <= 0 || pr.height <= 0) return;
+
+      const left = Math.max(pr.left, Math.min(box.startX, e.clientX));
+      const right = Math.min(pr.right, Math.max(box.startX, e.clientX));
+      const top = Math.max(pr.top, Math.min(box.startY, e.clientY));
+      const bottom = Math.min(pr.bottom, Math.max(box.startY, e.clientY));
+
+      if (right - left < 12 || bottom - top < 12) return;
+      onRegionCropped({
+        pageIndex: box.pageIndex,
+        u0: (left - pr.left) / pr.width,
+        v0: (top - pr.top) / pr.height,
+        u1: (right - pr.left) / pr.width,
+        v1: (bottom - pr.top) / pr.height,
+      });
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [dragBox, onRegionCropped]);
 
   // Empty welcome state
   if (!pdfBytes) {
@@ -637,7 +1060,7 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
   }
 
   return (
-    <div className="flex h-full min-w-0 flex-col">
+    <div ref={rootWrapRef} className="relative flex h-full min-w-0 flex-col">
       {/* Slim pane header */}
       <div
         className="flex h-8 shrink-0 items-center justify-between border-b px-3 text-[11px]"
@@ -652,17 +1075,41 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
         </span>
         <span className="shrink-0 tabular-nums" style={{ color: "var(--text-muted)" }}>
           {pageSizes.length > 0
-            ? `第 ${currentPage + 1}/${pageSizes.length} 页 · ${Math.round(effectiveScale * 100)}%`
+            ? (() => {
+                const lbl = formatPageLabel(currentPage, pageLabels);
+                const printed = lbl.printed ? ` · 书页 ${lbl.printed}` : "";
+                const rmode = readingMode === "single" ? " · 单页" : "";
+                return `第 ${lbl.physical}/${pageSizes.length} 页${printed}${rmode} · ${Math.round(effectiveScale * 100)}%`;
+              })()
             : "加载中..."}
         </span>
       </div>
 
-      {/* Continuous scrollable PDF canvas */}
+      {/* Scrollable PDF canvas (single-page or continuous) */}
       <div
         ref={scrollRef}
-        className="flex-1 overflow-auto px-4 py-5"
+        onMouseUp={handleMouseUp}
+        onMouseDown={handleCropMouseDown}
+        onContextMenu={handleContextMenu}
+        onScroll={() => {
+          if (selBar) setSelBar(null);
+        }}
+        className={`flex-1 overflow-auto px-4 py-5 ${cropMode ? "cursor-crosshair select-none" : ""}`}
         style={{ backgroundColor: "var(--bg-canvas)" }}
       >
+        {cropMode && (
+          <div
+            className="pointer-events-none sticky top-1 z-30 mx-auto mb-2 w-fit rounded-full border px-3 py-1 text-[11px] font-medium"
+            style={{
+              backgroundColor: "var(--accent)",
+              borderColor: "transparent",
+              color: "var(--accent-fg)",
+              boxShadow: "var(--shadow-sm)",
+            }}
+          >
+            拖拽框选公式、段落或图表（Esc 退出）
+          </div>
+        )}
         {loadError && (
           <div
             className="mx-auto max-w-md rounded-xl border p-4 text-xs"
@@ -675,23 +1122,177 @@ export const PdfPane = forwardRef<PdfPaneHandle, PdfPaneProps>(function PdfPane(
             {loadError}
           </div>
         )}
-        {pdfDoc && (
+        {pdfDoc && readingMode === "single" && pageSizes[currentPage] && (
+          <div className="flex flex-col items-center">
+            <PdfPageCanvas
+              key={`single-${currentPage}`}
+              pdfDoc={pdfDoc}
+              pageIndex={currentPage}
+              printedLabel={formatPageLabel(currentPage, pageLabels).printed}
+              scale={effectiveScale}
+              baseWidth={pageSizes[currentPage].w}
+              baseHeight={pageSizes[currentPage].h}
+              searchQuery={searchQuery}
+              shouldRender={true}
+              onPageSizeKnown={handlePageSizeKnown}
+            />
+          </div>
+        )}
+        {pdfDoc && readingMode === "continuous" && (
           <div className="flex flex-col items-center gap-4">
             {pageSizes.map((sz, idx) => (
               <PdfPageCanvas
                 key={idx}
                 pdfDoc={pdfDoc}
                 pageIndex={idx}
+                printedLabel={formatPageLabel(idx, pageLabels).printed}
                 scale={effectiveScale}
                 baseWidth={sz.w}
                 baseHeight={sz.h}
                 searchQuery={searchQuery}
                 shouldRender={visibleSet.has(idx)}
+                onPageSizeKnown={handlePageSizeKnown}
               />
             ))}
           </div>
         )}
       </div>
+
+      {/* Live drag crop rectangle */}
+      {dragBox && (() => {
+        const pr = dragBox.pageEl.getBoundingClientRect();
+        const left = Math.max(pr.left, Math.min(dragBox.startX, dragBox.curX));
+        const top = Math.max(pr.top, Math.min(dragBox.startY, dragBox.curY));
+        const width = Math.max(0, Math.min(pr.right, Math.max(dragBox.startX, dragBox.curX)) - left);
+        const height = Math.max(0, Math.min(pr.bottom, Math.max(dragBox.startY, dragBox.curY)) - top);
+        return (
+          <div
+            className="pointer-events-none fixed z-50 border-2 border-dashed"
+            style={{
+              left,
+              top,
+              width,
+              height,
+              borderColor: "var(--accent)",
+              backgroundColor: "rgba(36, 94, 160, 0.14)",
+            }}
+          />
+        );
+      })()}
+
+      {/* Selection quick-action bar */}
+      {selBar && !cropMode && (
+        <div
+          data-pdf-popover
+          className="animate-fade-in fixed z-50 flex items-center gap-1 rounded-xl border p-1"
+          style={{
+            left: selBar.x,
+            top: selBar.y,
+            backgroundColor: "var(--bg-surface)",
+            borderColor: "var(--border-strong)",
+            boxShadow: "var(--shadow-modal)",
+          }}
+        >
+          <button
+            onClick={() => {
+              const { text, pageIndex } = selBar;
+              setSelBar(null);
+              onTextSnippetAction(text, pageIndex, "translate");
+            }}
+            className="flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium transition-colors"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+          >
+            <Languages className="h-3 w-3" />
+            翻译
+          </button>
+          <button
+            onClick={() => {
+              const { text, pageIndex } = selBar;
+              setSelBar(null);
+              onTextSnippetAction(text, pageIndex, "explain_term");
+            }}
+            className="flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors"
+            style={{ backgroundColor: "var(--bg-subtle)", color: "var(--text-primary)" }}
+          >
+            <Sparkles className="h-3 w-3" style={{ color: "var(--accent)" }} />
+            解释
+          </button>
+          <button
+            onClick={() => {
+              navigator.clipboard.writeText(selBar.text).catch(() => {});
+              setSelBar(null);
+            }}
+            title="复制选中文本"
+            className="flex h-7 w-7 items-center justify-center rounded-lg"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            <Copy className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
+      {/* Right-click context menu */}
+      {ctxMenu && (
+        <div
+          data-pdf-popover
+          className="animate-fade-in fixed z-50 w-44 rounded-xl border p-1"
+          style={{
+            left: ctxMenu.x,
+            top: ctxMenu.y,
+            backgroundColor: "var(--bg-surface)",
+            borderColor: "var(--border)",
+            boxShadow: "var(--shadow-modal)",
+          }}
+        >
+          {ctxMenu.text && (
+            <>
+              <button
+                onClick={() => {
+                  const { text, pageIndex } = ctxMenu;
+                  setCtxMenu(null);
+                  onTextSnippetAction(text, pageIndex, "translate");
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+              >
+                <Languages className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                翻译选中文本
+              </button>
+              <button
+                onClick={() => {
+                  const { text, pageIndex } = ctxMenu;
+                  setCtxMenu(null);
+                  onTextSnippetAction(text, pageIndex, "explain_term");
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+              >
+                <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                解释选中术语
+              </button>
+              <button
+                onClick={() => {
+                  navigator.clipboard.writeText(ctxMenu.text).catch(() => {});
+                  setCtxMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+              >
+                <Copy className="h-3.5 w-3.5" style={{ color: "var(--text-secondary)" }} />
+                复制选中文本
+              </button>
+              <div className="my-1 border-t" style={{ borderColor: "var(--border)" }} />
+            </>
+          )}
+          <button
+            onClick={() => {
+              setCtxMenu(null);
+              onRequestCropMode();
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+          >
+            <Crop className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+            框选截图翻译
+          </button>
+        </div>
+      )}
     </div>
   );
 });

@@ -52,3 +52,84 @@ pub fn build_prompt_hash(mode: &str, custom_prompt: &str) -> String {
     let digest = hex::encode(hasher.finalize());
     digest[..12].to_string()
 }
+
+pub fn build_snippet_prompts(
+    kind: &str,
+    action: &str,
+    custom_question: &str,
+) -> (&'static str, String) {
+    match (kind, action) {
+        ("text", "explain_term") => (
+            "你是理工科科研文献术语顾问。请针对用户选中的英文专业术语或短语，用简洁、严谨、结构化的中文进行解释：\n\
+1. **标准中文译名**（给出学科通用译法及常见别名）。\n\
+2. **核心定义与物理/数学含义**（适当使用 LaTeX `$...$`）。\n\
+3. **所属学科与典型语境**（说明常见符号、单位或与其他概念的区别）。\n\
+直接输出 Markdown，不要寒暄。",
+            "请解释以下科研术语/短语：".to_string(),
+        ),
+        ("text", _) => (
+            "你是理工科科研文献翻译专家。请忠实、准确、流畅地将用户选中的英文单词、短语或段落翻译为学术中文。\n\
+严格保留数学符号、变量名、张量记号、单位及引用编号（行内公式使用 `$...$`，独立公式使用 `$$...$$`）。\n\
+直接输出译文，不要添加“以下是译文”等前后缀。",
+            "请翻译以下选区文本：".to_string(),
+        ),
+        ("region", "explain_formula") => (
+            "你是精通理工科理论推导的科研助手。请识别截图中的数学公式，并按以下结构输出 Markdown + LaTeX：\n\
+1. **精确 LaTeX 转录**（使用 `$$...$$` 或 `\\begin{aligned}...\\end{aligned}`）。\n\
+2. **物理/数学含义**（用清晰中文说明公式表达的定律、平衡或关系）。\n\
+3. **变量与单位说明**（用列表逐项解释每个符号、上下标及常见 SI 单位）。\n\
+4. **适用条件/假设**（如稳态、线性、小变形、不可压缩等）。\n\
+无法辨认处标注 `[公式待核对]`，严禁编造。",
+            "请转录并详细解释截图中的数学公式：".to_string(),
+        ),
+        ("region", "extract_latex") => (
+            "你是精确的数学公式 OCR 与 LaTeX 专家。请将截图中的公式精确转录为标准、可直接复制编译的 LaTeX 代码。\n\
+保留全部矢量/张量粗体（`\\mathbf`/`\\boldsymbol`）、上下标、偏导/积分限与公式编号（`\\tag{...}`）。\n\
+请同时给出一个渲染预览（`$$...$$`）以及对应的 ```latex 代码块。若有无法可靠识别的符号，标注 `[公式待核对]`。",
+            "请提取截图中的 LaTeX 公式代码：".to_string(),
+        ),
+        ("region", "explain_figure") => (
+            "你是理工科论文阅读助手。请仔细解读截图中的图表、示意图或数据表格：\n\
+1. **图表概述与核心结论**。\n\
+2. **坐标轴 / 图例 / 结构标注说明**（若为表格则归纳关键指标与量纲）。\n\
+3. **关键物理趋势或数值规律**。\n\
+4. **图注/表注中文翻译**（若截图包含）。\n\
+无法看清的数据或标签标注 `[无法可靠识别]`，严禁猜测具体数值。",
+            "请详细解读并翻译截图中的图表内容：".to_string(),
+        ),
+        ("region", "custom") => (
+            "你是理工科科研文献阅读助手。请结合截图中的公式、文字或图表，准确、严谨地回答用户提问。公式统一使用 LaTeX（`$...$` 与 `$$...$$`），无法辨认处标注 `[无法可靠识别]`。",
+            if custom_question.trim().is_empty() {
+                "请分析并解释截图中的内容：".to_string()
+            } else {
+                custom_question.trim().to_string()
+            },
+        ),
+        _ => (
+            "你是理工科科研文献视觉翻译专家。请忠实完整地识别并翻译截图中的全部内容（正文、表格、图注及公式）。\n\
+所有公式精确转录为 LaTeX（行内 `$...$`，独立 `$$...$$`），严格保留符号、单位与编号；无法可靠识别处标注 `[无法可靠识别]`。\n\
+直接输出 Markdown 译文，不要寒暄。",
+            "请识别并翻译截图中的科研文献内容：".to_string(),
+        ),
+    }
+}
+
+pub fn build_snippet_cache_key(
+    kind: &str,
+    action: &str,
+    engine_key: &str,
+    custom_question: &str,
+    content: &str,
+) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(kind.as_bytes());
+    hasher.update(b"|");
+    hasher.update(action.as_bytes());
+    hasher.update(b"|");
+    hasher.update(engine_key.as_bytes());
+    hasher.update(b"|");
+    hasher.update(custom_question.trim().as_bytes());
+    hasher.update(b"|");
+    hasher.update(content.as_bytes());
+    hex::encode(hasher.finalize())[..24].to_string()
+}

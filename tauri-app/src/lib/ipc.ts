@@ -7,6 +7,10 @@ import type {
   CacheStats,
   PdfMetaInfo,
   ReaderState,
+  SnippetAction,
+  SnippetEngine,
+  SnippetKind,
+  SnippetResponse,
   TestConnectionResult,
   TranslateResponse,
   TranslationMode,
@@ -41,8 +45,28 @@ export const api = {
   clearDocumentCache: (docHash: string) =>
     invoke<number>("clear_document_cache", { docHash }),
   clearAllCache: () => invoke<number>("clear_all_cache"),
+  clearSnippetsCache: () => invoke<number>("clear_snippets_cache"),
   cancelTranslation: (requestId: number) =>
     invoke<void>("cancel_translation", { requestId }),
+  translateSnippet: (req: {
+    request_id: number;
+    kind: SnippetKind;
+    action: SnippetAction;
+    doc_hash: string;
+    page_index: number;
+    source_text: string;
+    image_data_url: string;
+    custom_question: string;
+    engine_override?: SnippetEngine | null;
+    force_refresh: boolean;
+  }) => invoke<SnippetResponse>("translate_snippet_cmd", { req }),
+  onSnippetChunk: (
+    cb: (payload: { request_id: number; partial_markdown: string }) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ request_id: number; partial_markdown: string }>(
+      "snippet-chunk",
+      (ev) => cb(ev.payload),
+    ),
   translatePage: (req: {
     request_id: number;
     doc_hash: string;

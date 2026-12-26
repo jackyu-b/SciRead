@@ -4,18 +4,25 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type {
   AppConfig,
   FitMode,
+  NormalizedCropRect,
   ReaderState,
+  ReadingMode,
   SearchHit,
+  SnippetAction,
+  SnippetEngine,
+  SnippetKind,
   ThemeMode,
   TocItem,
   TranslationError,
   TranslationMode,
 } from "./types";
 import { api } from "./lib/ipc";
+import { formatPageLabel } from "./lib/pageTracker";
 import { HeaderBar } from "./components/HeaderBar";
 import { Sidebar } from "./components/Sidebar";
 import { PdfPane, type PdfPaneHandle } from "./components/PdfPane";
 import { TranslationPane } from "./components/TranslationPane";
+import { SnippetPopover } from "./components/SnippetPopover";
 import { SettingsModal } from "./components/SettingsModal";
 
 const DEFAULT_CONFIG: AppConfig = {
@@ -48,9 +55,15 @@ const DEFAULT_CONFIG: AppConfig = {
     translation_font_size: 15,
     zoom_factor: 1.25,
     fit_mode: "fit_width",
+    reading_mode: "continuous",
     strip_thinking_tags: true,
     custom_system_prompt: "",
     cache_enabled: true,
+    snippet_engine: "mt",
+    mt_provider: "google",
+    snippet_profile_id: "",
+    vision_snippet_profile_id: "",
+    crop_dpi: 280,
   },
 };
 
@@ -82,20 +95,46 @@ export default function App() {
   const [pdfBytes, setPdfBytes] = useState<ArrayBuffer | null>(null);
   const [pageCount, setPageCount] = useState(0);
   const [currentPage, setCurrentPage] = useState(0);
+  const [pageLabels, setPageLabels] = useState<string[] | null>(null);
   const [toc, setToc] = useState<TocItem[]>([]);
   const [cachedPages, setCachedPages] = useState<Set<number>>(new Set());
 
   // UI state
   const [mode, setMode] = useState<TranslationMode>("text");
   const [zoom, setZoom] = useState(1.25);
+  const [effectiveScale, setEffectiveScale] = useState(1.25);
   const [fitMode, setFitMode] = useState<FitMode>("fit_width");
+  const [readingMode, setReadingMode] = useState<ReadingMode>("continuous");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<"toc" | "search" | "pages">("toc");
+  const [cropMode, setCropMode] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [extractedPreview, setExtractedPreview] = useState("");
+
+  // Independent snippet (selection / region crop) popover state
+  const snippetReqSeqRef = useRef(100000);
+  const activeSnippetReqIdRef = useRef(0);
+  const [snipOpen, setSnipOpen] = useState(false);
+  const [snipKind, setSnipKind] = useState<SnippetKind>("text");
+  const [snipAction, setSnipAction] = useState<SnippetAction>("translate");
+  const [snipPageIndex, setSnipPageIndex] = useState(0);
+  const [snipSourceText, setSnipSourceText] = useState("");
+  const [snipImageUrl, setSnipImageUrl] = useState("");
+  const [snipImageSize, setSnipImageSize] = useState("");
+  const [snipCustomQ, setSnipCustomQ] = useState("");
+  const [snipMarkdown, setSnipMarkdown] = useState("");
+  const [snipModelName, setSnipModelName] = useState("");
+  const [snipEngine, setSnipEngine] = useState<SnippetEngine>("mt");
+  const [snipFromCache, setSnipFromCache] = useState(false);
+  const [snipLoading, setSnipLoading] = useState(false);
+  const [snipStreaming, setSnipStreaming] = useState(false);
+  const [snipElapsedMs, setSnipElapsedMs] = useState(0);
+  const [snipPromptTok, setSnipPromptTok] = useState(0);
+  const [snipCompTok, setSnipCompTok] = useState(0);
+  const [snipError, setSnipError] = useState<TranslationError | null>(null);
 
   // Translation state
   const [markdown, setMarkdown] = useState("");
@@ -108,6 +147,32 @@ export default function App() {
   const [promptTokens, setPromptTokens] = useState(0);
   const [completionTokens, setCompletionTokens] = useState(0);
   const [error, setError] = useState<TranslationError | null>(null);
+
+  // Strict stale-guard refs so async streaming/results can NEVER overwrite another page/mode/doc
+  const activeDocHashRef = useRef("");
+  const activePageRef = useRef(0);
+  const activeModeRef = useRef<TranslationMode>("text");
+  const activeProfileIdRef = useRef("deepseek-chat");
+  const activeReqMetaRef = useRef<{
+    id: number;
+    docHash: string;
+    pageIndex: number;
+    mode: TranslationMode;
+    profileId: string;
+  } | null>(null);
+
+  useEffect(() => {
+    activeDocHashRef.current = docHash;
+  }, [docHash]);
+  useEffect(() => {
+    activePageRef.current = currentPage;
+  }, [currentPage]);
+  useEffect(() => {
+    activeModeRef.current = mode;
+  }, [mode]);
+  useEffect(() => {
+    activeProfileIdRef.current = config.active_profile_id;
+  }, [config.active_profile_id]);
 
   // Sync theme attribute on root
   useEffect(() => {
@@ -129,7 +194,9 @@ export default function App() {
         setReaderState(st);
         setMode(cfg.preferences.default_mode);
         setZoom(cfg.preferences.zoom_factor);
+        setEffectiveScale(cfg.preferences.zoom_factor);
         setFitMode(cfg.preferences.fit_mode);
+        setReadingMode(cfg.preferences.reading_mode === "single" ? "single" : "continuous");
         setSidebarOpen(st.toc_visible);
         const total = (st.splitter_sizes?.[0] || 640) + (st.splitter_sizes?.[1] || 640);
         if (total > 100) {
@@ -149,12 +216,23 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Listen to streaming chunks from Rust
+  // Listen to streaming chunks from Rust (strictly guarded against stale doc/page/mode/profile)
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     api
       .onTranslateChunk(({ request_id, partial_markdown }) => {
-        if (request_id !== activeReqIdRef.current) return;
+        const meta = activeReqMetaRef.current;
+        if (
+          !meta ||
+          request_id !== meta.id ||
+          request_id !== activeReqIdRef.current ||
+          meta.docHash !== activeDocHashRef.current ||
+          meta.pageIndex !== activePageRef.current ||
+          meta.mode !== activeModeRef.current ||
+          meta.profileId !== activeProfileIdRef.current
+        ) {
+          return;
+        }
         setIsStreaming(true);
         setMarkdown(partial_markdown);
       })
@@ -165,6 +243,151 @@ export default function App() {
     return () => {
       unlisten?.();
     };
+  }, []);
+
+  // Listen to streaming chunks for independent snippet popover
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    api
+      .onSnippetChunk(({ request_id, partial_markdown }) => {
+        if (request_id !== activeSnippetReqIdRef.current) return;
+        setSnipStreaming(true);
+        setSnipMarkdown(partial_markdown);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const runSnippet = useCallback(
+    async (params: {
+      kind: SnippetKind;
+      action: SnippetAction;
+      pageIndex: number;
+      sourceText?: string;
+      imageDataUrl?: string;
+      imageSizeLabel?: string;
+      customQuestion?: string;
+      engineOverride?: SnippetEngine;
+      forceRefresh?: boolean;
+    }) => {
+      const reqId = ++snippetReqSeqRef.current;
+      activeSnippetReqIdRef.current = reqId;
+      const effEngine: SnippetEngine =
+        params.kind === "region" || params.action !== "translate"
+          ? "llm"
+          : (params.engineOverride ?? config.preferences.snippet_engine ?? "mt");
+
+      setSnipOpen(true);
+      setSnipKind(params.kind);
+      setSnipAction(params.action);
+      setSnipPageIndex(params.pageIndex);
+      setSnipSourceText(params.sourceText ?? "");
+      setSnipImageUrl(params.imageDataUrl ?? "");
+      setSnipImageSize(params.imageSizeLabel ?? "");
+      setSnipEngine(effEngine);
+      setSnipError(null);
+      setSnipFromCache(false);
+      setSnipMarkdown("");
+      setSnipModelName("");
+      setSnipElapsedMs(0);
+      setSnipPromptTok(0);
+      setSnipCompTok(0);
+
+      // For custom question without text yet, just show the popover ready for input
+      if (params.action === "custom" && !(params.customQuestion ?? "").trim()) {
+        setSnipLoading(false);
+        setSnipStreaming(false);
+        return;
+      }
+
+      setSnipLoading(true);
+      setSnipStreaming(false);
+      try {
+        const res = await api.translateSnippet({
+          request_id: reqId,
+          kind: params.kind,
+          action: params.action,
+          doc_hash: docHash,
+          page_index: params.pageIndex,
+          source_text: params.sourceText ?? "",
+          image_data_url: params.imageDataUrl ?? "",
+          custom_question: params.customQuestion ?? "",
+          engine_override: params.engineOverride ?? null,
+          force_refresh: Boolean(params.forceRefresh),
+        });
+        if (reqId !== activeSnippetReqIdRef.current) return;
+        setSnipMarkdown(res.markdown_text);
+        setSnipModelName(res.model_name);
+        setSnipEngine(res.engine);
+        setSnipFromCache(res.from_cache);
+        setSnipElapsedMs(res.elapsed_ms);
+        setSnipPromptTok(res.prompt_tokens);
+        setSnipCompTok(res.completion_tokens);
+      } catch (err) {
+        if (reqId !== activeSnippetReqIdRef.current) return;
+        const te = err as Partial<TranslationError>;
+        if (te.kind === "cancelled") return;
+        setSnipError({
+          message: te.message || String(err),
+          kind: te.kind || "unknown",
+          retryable: Boolean(te.retryable),
+        });
+      } finally {
+        if (reqId === activeSnippetReqIdRef.current) {
+          setSnipLoading(false);
+          setSnipStreaming(false);
+        }
+      }
+    },
+    [docHash, config.preferences.snippet_engine],
+  );
+
+  const handleTextSnippetAction = useCallback(
+    (text: string, pageIndex: number, action: SnippetAction) => {
+      runSnippet({ kind: "text", action, pageIndex, sourceText: text });
+    },
+    [runSnippet],
+  );
+
+  const handleRegionCropped = useCallback(
+    async (rect: NormalizedCropRect) => {
+      setCropMode(false);
+      if (!pdfRef.current) return;
+      try {
+        const dpi = config.preferences.crop_dpi || 280;
+        const img = await pdfRef.current.cropRegionForVision(rect, { dpi });
+        runSnippet({
+          kind: "region",
+          action: "translate",
+          pageIndex: rect.pageIndex,
+          imageDataUrl: img.dataUrl,
+          imageSizeLabel: `${img.width} × ${img.height} px · ${dpi} DPI`,
+        });
+      } catch (err) {
+        setSnipOpen(true);
+        setSnipKind("region");
+        setSnipError({
+          message: `局部截图失败：${err instanceof Error ? err.message : String(err)}`,
+          kind: "unknown",
+          retryable: false,
+        });
+      }
+    },
+    [config.preferences.crop_dpi, runSnippet],
+  );
+
+  const handleCancelSnippet = useCallback(() => {
+    if (activeSnippetReqIdRef.current) {
+      api.cancelTranslation(activeSnippetReqIdRef.current).catch(() => {});
+      activeSnippetReqIdRef.current = 0;
+    }
+    setSnipLoading(false);
+    setSnipStreaming(false);
   }, []);
 
   // Listen to Tauri native file drag & drop
@@ -225,6 +448,7 @@ export default function App() {
         if (activeReqIdRef.current) {
           api.cancelTranslation(activeReqIdRef.current).catch(() => {});
           activeReqIdRef.current = 0;
+          activeReqMetaRef.current = null;
         }
         setIsTranslating(false);
         setIsStreaming(false);
@@ -233,16 +457,19 @@ export default function App() {
         setDocPath(meta.path);
         setFileName(meta.file_name);
         setDocHash(meta.doc_hash);
+        activeDocHashRef.current = meta.doc_hash;
+        setPageLabels(null);
         setCachedPages(new Set(meta.cached_pages));
         setSearchQuery("");
         setSearchHits([]);
         setExtractedPreview("");
-        setPdfBytes(bytes);
 
         const st = stateSnapshot ?? readerState;
         const saved = st.doc_progress?.[meta.doc_hash];
         const startPage = saved?.page ?? 0;
         setCurrentPage(startPage);
+        activePageRef.current = startPage;
+        setPdfBytes(bytes);
         persistProgress(meta.doc_hash, startPage, meta.path, saved?.mode || mode);
       } catch (err) {
         setError({
@@ -269,8 +496,28 @@ export default function App() {
     async (pageIdx: number, curMode: TranslationMode, forceRefresh = false) => {
       if (!docHash || !pdfRef.current) return;
 
+      const profile =
+        config.profiles.find((p) => p.id === config.active_profile_id) ??
+        config.profiles[0];
+      const profileId = profile?.id ?? "";
+      const targetDocHash = docHash;
+
       const reqId = ++requestSeqRef.current;
       activeReqIdRef.current = reqId;
+      activeReqMetaRef.current = {
+        id: reqId,
+        docHash: targetDocHash,
+        pageIndex: pageIdx,
+        mode: curMode,
+        profileId,
+      };
+      const isStillCurrent = () =>
+        reqId === activeReqIdRef.current &&
+        targetDocHash === activeDocHashRef.current &&
+        pageIdx === activePageRef.current &&
+        curMode === activeModeRef.current &&
+        profileId === activeProfileIdRef.current;
+
       setError(null);
       setIsTranslating(true);
       setIsStreaming(false);
@@ -283,8 +530,8 @@ export default function App() {
       try {
         // Fast path: check cache first unless forceRefresh
         if (!forceRefresh && config.preferences.cache_enabled) {
-          const cached = await api.getCachedTranslation(docHash, pageIdx, curMode, false);
-          if (reqId !== activeReqIdRef.current) return;
+          const cached = await api.getCachedTranslation(targetDocHash, pageIdx, curMode, false);
+          if (!isStillCurrent()) return;
           if (cached) {
             setMarkdown(cached.markdown_text);
             setModelName(cached.model_name);
@@ -299,9 +546,6 @@ export default function App() {
           }
         }
 
-        const profile =
-          config.profiles.find((p) => p.id === config.active_profile_id) ??
-          config.profiles[0];
         let sourceText = "";
         let imageDataUrl = "";
 
@@ -315,14 +559,14 @@ export default function App() {
           imageDataUrl = img.dataUrl;
         } else {
           sourceText = await pdfRef.current.extractPageText(pageIdx);
-          setExtractedPreview(sourceText);
+          if (isStillCurrent()) setExtractedPreview(sourceText);
         }
 
-        if (reqId !== activeReqIdRef.current) return;
+        if (!isStillCurrent()) return;
 
         const resp = await api.translatePage({
           request_id: reqId,
-          doc_hash: docHash,
+          doc_hash: targetDocHash,
           page_index: pageIdx,
           mode: curMode,
           source_text: sourceText,
@@ -331,7 +575,17 @@ export default function App() {
           profile_id: profile?.id ?? null,
         });
 
-        if (reqId !== activeReqIdRef.current) return;
+        // Always mark page as cached in grid for matching document even if user scrolled away
+        if (targetDocHash === activeDocHashRef.current) {
+          setCachedPages((prev) => {
+            if (prev.has(pageIdx)) return prev;
+            const next = new Set(prev);
+            next.add(pageIdx);
+            return next;
+          });
+        }
+
+        if (!isStillCurrent()) return;
 
         setMarkdown(resp.markdown_text);
         setModelName(resp.model_name);
@@ -340,13 +594,8 @@ export default function App() {
         setCompletionTokens(resp.completion_tokens);
         setFromCache(resp.from_cache);
         setOfflineFallback(resp.offline_fallback);
-        setCachedPages((prev) => {
-          const next = new Set(prev);
-          next.add(pageIdx);
-          return next;
-        });
       } catch (err) {
-        if (reqId !== activeReqIdRef.current) return;
+        if (!isStillCurrent()) return;
         const te = err as Partial<TranslationError>;
         if (te.kind === "cancelled") {
           return;
@@ -358,6 +607,7 @@ export default function App() {
         });
       } finally {
         if (reqId === activeReqIdRef.current) {
+          activeReqMetaRef.current = null;
           setIsTranslating(false);
           setIsStreaming(false);
         }
@@ -384,6 +634,7 @@ export default function App() {
         if (activeReqIdRef.current) {
           api.cancelTranslation(activeReqIdRef.current).catch(() => {});
           activeReqIdRef.current = 0;
+          activeReqMetaRef.current = null;
         }
         setIsTranslating(false);
         setIsStreaming(false);
@@ -399,6 +650,7 @@ export default function App() {
         if (activeReqIdRef.current) {
           api.cancelTranslation(activeReqIdRef.current).catch(() => {});
           activeReqIdRef.current = 0;
+          activeReqMetaRef.current = null;
         }
         setIsTranslating(false);
         setIsStreaming(false);
@@ -443,6 +695,7 @@ export default function App() {
     if (activeReqIdRef.current) {
       api.cancelTranslation(activeReqIdRef.current).catch(() => {});
       activeReqIdRef.current = 0;
+      activeReqMetaRef.current = null;
     }
     setIsTranslating(false);
     setIsStreaming(false);
@@ -471,24 +724,39 @@ export default function App() {
   );
 
   const handleDocumentLoaded = useCallback(
-    ({ pageCount: count, toc: outline, computedZoom }: { pageCount: number; toc: TocItem[]; computedZoom: number }) => {
+    ({
+      pageCount: count,
+      toc: outline,
+      pageLabels: labels,
+      computedZoom,
+    }: {
+      pageCount: number;
+      toc: TocItem[];
+      pageLabels: string[] | null;
+      computedZoom: number;
+    }) => {
       setPageCount(count);
       setToc(outline);
-      if (fitMode !== "custom") setZoom(computedZoom);
+      setPageLabels(labels);
+      setEffectiveScale(computedZoom);
       // Scroll to saved page if > 0
       window.setTimeout(() => {
         const saved = readerState.doc_progress?.[docHash]?.page ?? 0;
         if (saved > 0 && saved < count) {
           setCurrentPage(saved);
+          activePageRef.current = saved;
           pdfRef.current?.scrollToPage(saved);
         }
-      }, 180);
+      }, 120);
     },
-    [fitMode, readerState.doc_progress, docHash],
+    [readerState.doc_progress, docHash],
   );
 
   const saveConfigQuick = useCallback(async (next: AppConfig) => {
     setConfig(next);
+    if (next.preferences.reading_mode === "single" || next.preferences.reading_mode === "continuous") {
+      setReadingMode(next.preferences.reading_mode);
+    }
     try {
       await api.saveConfig(next);
     } catch (e) {
@@ -570,6 +838,9 @@ export default function App() {
         e.preventDefault();
         setSidebarOpen(true);
         setSidebarTab("search");
+      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (pageCount > 0) setCropMode((v) => !v);
       } else if (e.ctrlKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
         setMode((m) => (m === "text" ? "vision" : "text"));
@@ -582,6 +853,11 @@ export default function App() {
       } else if (e.key === "Escape") {
         if (settingsOpen) {
           setSettingsOpen(false);
+        } else if (cropMode) {
+          setCropMode(false);
+        } else if (snipOpen) {
+          handleCancelSnippet();
+          setSnipOpen(false);
         } else if (isTranslating) {
           handleCancel();
         }
@@ -618,11 +894,14 @@ export default function App() {
     handleOpenPdfDialog,
     runTranslation,
     handleCancel,
+    handleCancelSnippet,
     handlePageJump,
     currentPage,
     mode,
     pageCount,
     settingsOpen,
+    cropMode,
+    snipOpen,
     isTranslating,
   ]);
 
@@ -632,11 +911,14 @@ export default function App() {
         fileName={fileName}
         pageCount={pageCount}
         currentPage={currentPage}
-        zoom={zoom}
+        zoom={effectiveScale}
         fitMode={fitMode}
+        readingMode={readingMode}
+        printedPageLabel={formatPageLabel(currentPage, pageLabels).printed}
         mode={mode}
         theme={config.preferences.theme}
         sidebarOpen={sidebarOpen}
+        cropMode={cropMode}
         autoTranslate={config.preferences.auto_translate}
         isTranslating={isTranslating}
         profiles={config.profiles}
@@ -649,12 +931,20 @@ export default function App() {
             return next;
           });
         }}
+        onToggleCropMode={() => setCropMode((v) => !v)}
         onOpenPdf={handleOpenPdfDialog}
         onOpenRecent={(p) => loadPdfFromPath(p)}
         onPageChange={handlePageJump}
         onZoomChange={(z, fm) => {
           setZoom(z);
           setFitMode(fm);
+        }}
+        onReadingModeChange={(rm) => {
+          setReadingMode(rm);
+          saveConfigQuick({
+            ...config,
+            preferences: { ...config.preferences, reading_mode: rm },
+          });
         }}
         onModeChange={setMode}
         onProfileChange={(id) =>
@@ -717,16 +1007,22 @@ export default function App() {
               currentPage={currentPage}
               zoom={zoom}
               fitMode={fitMode}
+              readingMode={readingMode}
+              cropMode={cropMode}
               searchQuery={searchQuery}
               recentFiles={readerState.recent_files}
               onDocumentLoaded={handleDocumentLoaded}
               onVisiblePageChange={handleVisiblePageChange}
+              onEffectiveScaleChange={setEffectiveScale}
               onZoomChange={(z, fm) => {
                 setZoom(z);
                 setFitMode(fm);
               }}
               onOpenPdf={handleOpenPdfDialog}
               onOpenRecent={(p) => loadPdfFromPath(p)}
+              onTextSnippetAction={handleTextSnippetAction}
+              onRegionCropped={handleRegionCropped}
+              onRequestCropMode={() => setCropMode(true)}
             />
           </div>
 
@@ -744,6 +1040,7 @@ export default function App() {
             <TranslationPane
               hasDoc={pageCount > 0}
               pageIndex={currentPage}
+              printedPageLabel={formatPageLabel(currentPage, pageLabels).printed}
               markdown={markdown}
               isTranslating={isTranslating}
               isStreaming={isStreaming}
@@ -770,6 +1067,73 @@ export default function App() {
           </div>
         </div>
       </div>
+
+      <SnippetPopover
+        open={snipOpen}
+        kind={snipKind}
+        action={snipAction}
+        pageIndex={snipPageIndex}
+        sourceText={snipSourceText}
+        imageDataUrl={snipImageUrl}
+        imageSizeLabel={snipImageSize}
+        customQuestion={snipCustomQ}
+        markdown={snipMarkdown}
+        modelName={snipModelName}
+        engine={snipEngine}
+        mtProviderLabel={
+          config.preferences.mt_provider === "mymemory" ? "MyMemory MT" : "Google Translate"
+        }
+        fromCache={snipFromCache}
+        isLoading={snipLoading}
+        isStreaming={snipStreaming}
+        elapsedMs={snipElapsedMs}
+        promptTokens={snipPromptTok}
+        completionTokens={snipCompTok}
+        error={snipError}
+        fontSize={config.preferences.translation_font_size}
+        onClose={() => {
+          handleCancelSnippet();
+          setSnipOpen(false);
+        }}
+        onCancel={handleCancelSnippet}
+        onSwitchAction={(nextAction, engineOverride) =>
+          runSnippet({
+            kind: snipKind,
+            action: nextAction,
+            pageIndex: snipPageIndex,
+            sourceText: snipSourceText,
+            imageDataUrl: snipImageUrl,
+            imageSizeLabel: snipImageSize,
+            customQuestion: nextAction === "custom" ? snipCustomQ : "",
+            engineOverride,
+          })
+        }
+        onCustomQuestionChange={setSnipCustomQ}
+        onSubmitCustom={() =>
+          runSnippet({
+            kind: "region",
+            action: "custom",
+            pageIndex: snipPageIndex,
+            imageDataUrl: snipImageUrl,
+            imageSizeLabel: snipImageSize,
+            customQuestion: snipCustomQ,
+          })
+        }
+        onRetranslate={() =>
+          runSnippet({
+            kind: snipKind,
+            action: snipAction,
+            pageIndex: snipPageIndex,
+            sourceText: snipSourceText,
+            imageDataUrl: snipImageUrl,
+            imageSizeLabel: snipImageSize,
+            customQuestion: snipAction === "custom" ? snipCustomQ : "",
+            engineOverride: snipKind === "text" && snipAction === "translate" ? snipEngine : undefined,
+            forceRefresh: true,
+          })
+        }
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
 
       <SettingsModal
         open={settingsOpen}

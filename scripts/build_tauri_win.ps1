@@ -13,8 +13,9 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 Write-Host "==> Installing frontend dependencies..."
 npm --prefix $AppDir ci
 
-Write-Host "==> Running PDF.js extractor tests..."
+Write-Host "==> Running PDF.js extractor & page tracker tests..."
 npm --prefix $AppDir run test:extractor
+npm --prefix $AppDir run test:page-tracker
 
 Write-Host "==> Running Rust backend unit tests..."
 cargo test --manifest-path (Join-Path $AppDir "src-tauri\Cargo.toml")

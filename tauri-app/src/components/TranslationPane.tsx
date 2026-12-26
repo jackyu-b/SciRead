@@ -20,6 +20,7 @@ import { formatMs, formatTokens } from "../lib/utils";
 interface TranslationPaneProps {
   hasDoc: boolean;
   pageIndex: number;
+  printedPageLabel: string | null;
   markdown: string;
   isTranslating: boolean;
   isStreaming: boolean;
@@ -42,6 +43,7 @@ interface TranslationPaneProps {
 export function TranslationPane({
   hasDoc,
   pageIndex,
+  printedPageLabel,
   markdown,
   isTranslating,
   isStreaming,
@@ -99,6 +101,22 @@ export function TranslationPane({
       >
         <div className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 font-medium">AI 译文</span>
+          {hasDoc && (
+            <span
+              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] tabular-nums"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                color: "var(--text-secondary)",
+              }}
+              title={
+                printedPageLabel
+                  ? `对应 PDF 物理第 ${pageIndex + 1} 页（原书印刷页码：${printedPageLabel}）`
+                  : `对应 PDF 物理第 ${pageIndex + 1} 页`
+              }
+            >
+              第 {pageIndex + 1} 页{printedPageLabel ? ` · 书页 ${printedPageLabel}` : ""}
+            </span>
+          )}
           {markdown && !isStreaming && fromCache && (
             <span
               className="flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"

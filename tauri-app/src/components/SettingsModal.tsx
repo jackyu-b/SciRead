@@ -20,6 +20,9 @@ import type {
   AppConfig,
   AppPathsInfo,
   CacheStats,
+  MtProvider,
+  ReadingMode,
+  SnippetEngine,
   ThemeMode,
 } from "../types";
 import { api } from "../lib/ipc";
@@ -675,6 +678,41 @@ export function SettingsModal({
 
                 <div className="flex flex-col gap-1.5">
                   <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                    默认阅读模式
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        { id: "continuous", label: "连续滚动" },
+                        { id: "single", label: "单页对照" },
+                      ] as Array<{ id: ReadingMode; label: string }>
+                    ).map((rm) => {
+                      const active = (draft.preferences.reading_mode || "continuous") === rm.id;
+                      return (
+                        <button
+                          key={rm.id}
+                          onClick={() =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              preferences: { ...prev.preferences, reading_mode: rm.id },
+                            }))
+                          }
+                          className="h-9 rounded-lg border text-xs font-medium transition-all"
+                          style={{
+                            backgroundColor: active ? "var(--accent-soft)" : "var(--bg-surface)",
+                            borderColor: active ? "var(--accent)" : "var(--border)",
+                            color: active ? "var(--accent)" : "var(--text-primary)",
+                          }}
+                        >
+                          {rm.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
                     界面主题
                   </span>
                   <div className="grid grid-cols-3 gap-1.5">
@@ -867,6 +905,146 @@ export function SettingsModal({
                   style={inputStyle}
                 />
               </div>
+
+              {/* Independent selection & crop translation settings */}
+              <div
+                className="space-y-3 rounded-xl border p-4"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border)",
+                }}
+              >
+                <div className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+                  划词选区与局部截图设置（独立于整页翻译）
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      默认划词翻译引擎
+                    </span>
+                    <select
+                      value={draft.preferences.snippet_engine || "mt"}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          preferences: {
+                            ...prev.preferences,
+                            snippet_engine: e.target.value as SnippetEngine,
+                          },
+                        }))
+                      }
+                      className="h-8 rounded-lg border px-2 text-xs outline-none"
+                      style={inputStyle}
+                    >
+                      <option value="mt">传统机器翻译（免费/快速）</option>
+                      <option value="llm">LLM 大模型翻译（术语更准）</option>
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      机器翻译服务商
+                    </span>
+                    <select
+                      value={draft.preferences.mt_provider || "google"}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          preferences: {
+                            ...prev.preferences,
+                            mt_provider: e.target.value as MtProvider,
+                          },
+                        }))
+                      }
+                      className="h-8 rounded-lg border px-2 text-xs outline-none"
+                      style={inputStyle}
+                    >
+                      <option value="google">Google Translate（免 Key）</option>
+                      <option value="mymemory">MyMemory MT（免 Key）</option>
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      划词 / 术语解释 LLM 模型
+                    </span>
+                    <select
+                      value={draft.preferences.snippet_profile_id || ""}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          preferences: {
+                            ...prev.preferences,
+                            snippet_profile_id: e.target.value,
+                          },
+                        }))
+                      }
+                      className="h-8 rounded-lg border px-2 text-xs outline-none"
+                      style={inputStyle}
+                    >
+                      <option value="">跟随整页当前模型</option>
+                      {draft.profiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      局部截图视觉模型
+                    </span>
+                    <select
+                      value={draft.preferences.vision_snippet_profile_id || ""}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          preferences: {
+                            ...prev.preferences,
+                            vision_snippet_profile_id: e.target.value,
+                          },
+                        }))
+                      }
+                      className="h-8 rounded-lg border px-2 text-xs outline-none"
+                      style={inputStyle}
+                    >
+                      <option value="">自动选用首个视觉模型</option>
+                      {draft.profiles
+                        .filter((p) => p.supports_vision)
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                </div>
+                <label className="flex flex-col gap-1 pt-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      局部截图独立分辨率（不受屏幕缩放影响）
+                    </span>
+                    <span className="tabular-nums" style={{ color: "var(--accent)" }}>
+                      {draft.preferences.crop_dpi || 280} DPI
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={150}
+                    max={400}
+                    step={10}
+                    value={draft.preferences.crop_dpi || 280}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        preferences: {
+                          ...prev.preferences,
+                          crop_dpi: Number(e.target.value),
+                        },
+                      }))
+                    }
+                    className="accent-[var(--accent)]"
+                  />
+                </label>
+              </div>
             </div>
           )}
 
@@ -874,8 +1052,8 @@ export function SettingsModal({
             <div className="space-y-5">
               <div className="grid grid-cols-4 gap-3">
                 {[
-                  { label: "缓存译文页数", value: String(cacheStats?.entries ?? 0) },
-                  { label: "已缓存文献数", value: String(cacheStats?.docs ?? 0) },
+                  { label: "整页缓存页数", value: String(cacheStats?.entries ?? 0) },
+                  { label: "局部缓存条数", value: String(cacheStats?.snippet_entries ?? 0) },
                   {
                     label: "累计 Token",
                     value: formatTokens(
@@ -945,6 +1123,18 @@ export function SettingsModal({
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   清除当前文献缓存
+                </button>
+                <button
+                  onClick={async () => {
+                    const removed = await api.clearSnippetsCache();
+                    setCacheNotice(`已清空 ${removed} 条局部翻译缓存`);
+                    setCacheStats(await api.getCacheStats());
+                  }}
+                  className="flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium"
+                  style={inputStyle}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  清空局部缓存
                 </button>
                 <button
                   onClick={handleClearAllCache}

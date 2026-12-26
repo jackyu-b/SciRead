@@ -18,9 +18,12 @@ import {
   Square,
   Sun,
   BookOpen,
+  File,
+  Rows3,
+  Scan,
   Zap,
 } from "lucide-react";
-import type { ApiProfile, FitMode, ThemeMode, TranslationMode } from "../types";
+import type { ApiProfile, FitMode, ReadingMode, ThemeMode, TranslationMode } from "../types";
 import { cx, fileNameFromPath } from "../lib/utils";
 
 interface HeaderBarProps {
@@ -29,19 +32,24 @@ interface HeaderBarProps {
   currentPage: number;
   zoom: number;
   fitMode: FitMode;
+  readingMode: ReadingMode;
+  printedPageLabel: string | null;
   mode: TranslationMode;
   theme: ThemeMode;
   sidebarOpen: boolean;
+  cropMode: boolean;
   autoTranslate: boolean;
   isTranslating: boolean;
   profiles: ApiProfile[];
   activeProfileId: string;
   recentFiles: string[];
   onToggleSidebar: () => void;
+  onToggleCropMode: () => void;
   onOpenPdf: () => void;
   onOpenRecent: (path: string) => void;
   onPageChange: (pageIndex: number) => void;
   onZoomChange: (zoom: number, fitMode: FitMode) => void;
+  onReadingModeChange: (readingMode: ReadingMode) => void;
   onModeChange: (mode: TranslationMode) => void;
   onProfileChange: (profileId: string) => void;
   onTranslate: () => void;
@@ -58,19 +66,24 @@ export function HeaderBar({
   currentPage,
   zoom,
   fitMode,
+  readingMode,
+  printedPageLabel,
   mode,
   theme,
   sidebarOpen,
+  cropMode,
   autoTranslate,
   isTranslating,
   profiles,
   activeProfileId,
   recentFiles,
   onToggleSidebar,
+  onToggleCropMode,
   onOpenPdf,
   onOpenRecent,
   onPageChange,
   onZoomChange,
+  onReadingModeChange,
   onModeChange,
   onProfileChange,
   onTranslate,
@@ -255,7 +268,14 @@ export function HeaderBar({
           <input
             type="text"
             inputMode="numeric"
-            aria-label="页码"
+            aria-label="PDF 物理页码"
+            title={
+              hasDoc
+                ? printedPageLabel
+                  ? `PDF 物理页码 ${currentPage + 1} / ${pageCount}（原书印刷页码：${printedPageLabel}）`
+                  : `PDF 物理页码 ${currentPage + 1} / ${pageCount}`
+                : "页码"
+            }
             disabled={!hasDoc}
             value={hasDoc ? pageInput : "0"}
             onChange={(e) => setPageInput(e.target.value)}
@@ -341,6 +361,42 @@ export function HeaderBar({
           </button>
         </div>
 
+        {/* Reading mode segmented toggle (single vs continuous) */}
+        <div
+          className="hidden h-8 items-center rounded-lg border p-0.5 lg:flex"
+          style={{
+            backgroundColor: "var(--bg-subtle)",
+            borderColor: "var(--border)",
+          }}
+        >
+          <button
+            onClick={() => onReadingModeChange("single")}
+            title="单页对照模式（左右严格锁定同一 PDF 页）"
+            className="flex h-[26px] items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-all"
+            style={{
+              backgroundColor: readingMode === "single" ? "var(--bg-surface)" : "transparent",
+              color: readingMode === "single" ? "var(--accent)" : "var(--text-secondary)",
+              boxShadow: readingMode === "single" ? "var(--shadow-sm)" : "none",
+            }}
+          >
+            <File className="h-3 w-3" />
+            单页
+          </button>
+          <button
+            onClick={() => onReadingModeChange("continuous")}
+            title="连续滚动模式（以视口主要可见页同步译文）"
+            className="flex h-[26px] items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-all"
+            style={{
+              backgroundColor: readingMode === "continuous" ? "var(--bg-surface)" : "transparent",
+              color: readingMode === "continuous" ? "var(--accent)" : "var(--text-secondary)",
+              boxShadow: readingMode === "continuous" ? "var(--shadow-sm)" : "none",
+            }}
+          >
+            <Rows3 className="h-3 w-3" />
+            连续
+          </button>
+        </div>
+
         {/* Mode segmented toggle */}
         <div
           className="flex h-8 items-center rounded-lg border p-0.5"
@@ -423,6 +479,21 @@ export function HeaderBar({
             翻译
           </button>
         )}
+
+        <button
+          disabled={!hasDoc}
+          onClick={onToggleCropMode}
+          title="框选局部截图翻译 (Ctrl+Shift+S)"
+          className="flex h-8 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors disabled:opacity-35"
+          style={{
+            backgroundColor: cropMode ? "var(--accent-soft)" : "var(--bg-surface)",
+            borderColor: cropMode ? "var(--accent)" : "var(--border)",
+            color: cropMode ? "var(--accent)" : "var(--text-secondary)",
+          }}
+        >
+          <Scan className="h-3.5 w-3.5" />
+          <span className="hidden xl:inline">框选</span>
+        </button>
 
         <button
           disabled={!hasDoc || isTranslating}

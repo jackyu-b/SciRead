@@ -62,6 +62,10 @@ fn default_delay() -> u32 { 350 }
 fn default_font_size() -> u32 { 15 }
 fn default_zoom() -> f64 { 1.25 }
 fn default_fit() -> String { "fit_width".to_string() }
+fn default_reading_mode() -> String { "continuous".to_string() }
+fn default_snippet_engine() -> String { "mt".to_string() }
+fn default_mt_provider() -> String { "google".to_string() }
+fn default_crop_dpi() -> u32 { 280 }
 fn default_splitter() -> Vec<i32> { vec![640, 640] }
 
 impl ApiProfile {
@@ -112,12 +116,24 @@ pub struct Preferences {
     pub zoom_factor: f64,
     #[serde(default = "default_fit")]
     pub fit_mode: String,
+    #[serde(default = "default_reading_mode")]
+    pub reading_mode: String,
     #[serde(default = "default_true")]
     pub strip_thinking_tags: bool,
     #[serde(default)]
     pub custom_system_prompt: String,
     #[serde(default = "default_true")]
     pub cache_enabled: bool,
+    #[serde(default = "default_snippet_engine")]
+    pub snippet_engine: String,
+    #[serde(default = "default_mt_provider")]
+    pub mt_provider: String,
+    #[serde(default)]
+    pub snippet_profile_id: String,
+    #[serde(default)]
+    pub vision_snippet_profile_id: String,
+    #[serde(default = "default_crop_dpi")]
+    pub crop_dpi: u32,
 }
 
 impl Default for Preferences {
@@ -130,9 +146,15 @@ impl Default for Preferences {
             translation_font_size: 15,
             zoom_factor: 1.25,
             fit_mode: "fit_width".to_string(),
+            reading_mode: "continuous".to_string(),
             strip_thinking_tags: true,
             custom_system_prompt: String::new(),
             cache_enabled: true,
+            snippet_engine: "mt".to_string(),
+            mt_provider: "google".to_string(),
+            snippet_profile_id: String::new(),
+            vision_snippet_profile_id: String::new(),
+            crop_dpi: 280,
         }
     }
 }
@@ -151,6 +173,16 @@ impl Preferences {
         if !matches!(self.fit_mode.as_str(), "custom" | "fit_width" | "fit_page") {
             self.fit_mode = "fit_width".to_string();
         }
+        if self.reading_mode != "single" {
+            self.reading_mode = "continuous".to_string();
+        }
+        if self.snippet_engine != "llm" {
+            self.snippet_engine = "mt".to_string();
+        }
+        if self.mt_provider != "mymemory" {
+            self.mt_provider = "google".to_string();
+        }
+        self.crop_dpi = self.crop_dpi.clamp(150, 400);
     }
 }
 

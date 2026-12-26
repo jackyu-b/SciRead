@@ -564,3 +564,74 @@ export async function renderPdfPageToDataUrl(
       : canvas.toDataURL(mime, quality);
   return { dataUrl, width: canvas.width, height: canvas.height };
 }
+
+/**
+ * Render a normalized sub-rectangle `(u0, v0, u1, v1) ∈ [0, 1]` directly from
+ * the PDF.js vector page stream at an independent high DPI (e.g. 280 DPI).
+ *
+ * Quality is completely independent of the current screen zoom level, keeping
+ * subscripts, superscripts, fractions, and figure labels razor-sharp while
+ * allocating only the cropped region's canvas pixels.
+ */
+export async function cropPdfRegionToDataUrl(
+  page: PDFPageProxy,
+  rect: { u0: number; v0: number; u1: number; v1: number },
+  opts: {
+    dpi?: number;
+    maxDim?: number;
+    format?: "jpeg" | "png";
+    quality?: number;
+  } = {},
+): Promise<{ dataUrl: string; width: number; height: number }> {
+  const u0 = Math.max(0, Math.min(1, Math.min(rect.u0, rect.u1)));
+  const v0 = Math.max(0, Math.min(1, Math.min(rect.v0, rect.v1)));
+  const u1 = Math.max(0, Math.min(1, Math.max(rect.u0, rect.u1)));
+  const v1 = Math.max(0, Math.min(1, Math.max(rect.v0, rect.v1)));
+  const du = Math.max(0.01, u1 - u0);
+  const dv = Math.max(0.01, v1 - v0);
+
+  const baseVp = page.getViewport({ scale: 1.0 });
+  const regionPdfW = du * baseVp.width;
+  const regionPdfH = dv * baseVp.height;
+
+  const dpi = Math.max(150, Math.min(400, opts.dpi ?? 280));
+  const maxDim = Math.max(600, Math.min(2400, opts.maxDim ?? 1600));
+  let renderScale = dpi / 72.0;
+
+  // Ensure small equation crops stay legible (~>= 48px height) without exploding memory
+  const minEdge = Math.min(regionPdfW, regionPdfH) * renderScale;
+  if (minEdge > 0 && minEdge < 64) {
+    renderScale = Math.min(6.0, renderScale * (64 / minEdge));
+  }
+  const longest = Math.max(regionPdfW, regionPdfH) * renderScale;
+  if (longest > maxDim && longest > 0) {
+    renderScale *= maxDim / longest;
+  }
+
+  const fullVp = page.getViewport({ scale: renderScale });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(regionPdfW * renderScale));
+  canvas.height = Math.max(1, Math.round(regionPdfH * renderScale));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("无法创建局部截图画布上下文");
+  }
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const offsetX = -u0 * fullVp.width;
+  const offsetY = -v0 * fullVp.height;
+  await page.render({
+    canvasContext: ctx,
+    viewport: fullVp,
+    transform: [1, 0, 0, 1, offsetX, offsetY],
+  }).promise;
+
+  // PNG preserves razor-sharp thin strokes in equations; JPEG for large figure crops
+  const fmt = opts.format ?? (canvas.width * canvas.height < 600_000 ? "png" : "jpeg");
+  const mime = fmt === "png" ? "image/png" : "image/jpeg";
+  const quality = Math.max(0.6, Math.min(1.0, (opts.quality ?? 92) / 100));
+  const dataUrl =
+    fmt === "png" ? canvas.toDataURL(mime) : canvas.toDataURL(mime, quality);
+  return { dataUrl, width: canvas.width, height: canvas.height };
+}
